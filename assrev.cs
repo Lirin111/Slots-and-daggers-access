@@ -1,1 +1,0 @@
-using System;using System.Reflection;class Program{    static void Main()    {        string path = @"Pfad\zu\Assembly-CSharp.dll";        Assembly assembly = Assembly.LoadFrom(path);        foreach (Type type in assembly.GetTypes())        {            Console.WriteLine(type.FullName);        }    }}

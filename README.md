@@ -81,6 +81,17 @@ The mod will automatically load and announce "Slots And Daggers Accessibility Mo
 - **Combat**: All damage dealt and received is announced
 - **Status**: Health, shields, and coins are announced when changed
 
+### Hotkeys
+| Keyboard | Controller | What it announces |
+|---|---|---|
+| P | Left trigger | Your health, shield and coins. In the upgrade shop: your coins. In the modifier shop: your chips. |
+| E | Right trigger | Enemy health, shield, poison, stun and its next action |
+| F2 | | Turn the mouse on or off. It is off by default: the game selects whatever is under the invisible mouse pointer, which made focus jump around. |
+
+### Shops
+- **Upgrade shop**: each option is announced with its name, cost (and whether you can afford it) and description. After buying, you hear what you bought and how many coins are left.
+- **Modifier shop**: each modifier is announced with its description, chip cost and current level.
+
 ### Tips for Best Experience
 1. **Listen for State Changes**: The game announces when entering different phases
 2. **Health Monitoring**: Pay attention to health announcements during enemy turns
@@ -118,7 +129,10 @@ Slots And Daggers is a roguelike slot machine RPG where you:
 - Game assemblies for references
 
 ### Build Steps
-1. Ensure all paths in `SlotsAndDaggersAccessibilityMod.csproj` are correct
+1. The project expects the game at `E:\Steam\steamapps\common\Slots and Daggers`. If yours is elsewhere, pass
+   the path instead of editing the project file:
+   `dotnet build -c Release -p:GameDir="D:\Steam\steamapps\common\Slots and Daggers"`
+   (or set a `GameDir` environment variable)
 2. Run `BuildAndDeploy.ps1` in PowerShell:
    ```powershell
    .\BuildAndDeploy.ps1
@@ -165,6 +179,24 @@ For issues, suggestions, or contributions:
 - Suggestions for improving announcement clarity are welcome
 
 ## Version History
+
+### v1.1.0
+- Controller support for the status hotkeys (left/right trigger), contributed in PR #1
+- Upgrade shop: P announces coins only; options announce cost, affordability and purchase results
+- Spin results now report what actually happened (damage dealt, coins, healing, shield) instead of
+  re-computing the game's formulas, which gave wrong numbers (missing level/upgrade bonuses,
+  mirror repeats, skill checks, wrong critical multipliers)
+- Damage taken now includes damage absorbed by shields; numbers match what the game shows on screen
+- Fixed doubled speech: modifier cost read twice, power-up descriptions read twice in the shop,
+  wheel symbols re-announced when the game stops an already stopped wheel
+- Focus announcements (levels, equipment, shop items) now interrupt instead of queueing up
+- Enemy status includes multi-hit attacks, special actions, poison and stun
+- Attack-phase and power-up damage is announced
+- Fixed every patch running twice (MelonLoader already applies them), which doubled counts and speech
+- Mouse disabled by default (F2 toggles) so focus no longer jumps to whatever is under the pointer
+- Each wheel's final symbol is announced, including lucky rolls and criticals
+- Coin rewards (enemy defeat, quick kill bonus, power-ups) are announced; coins are read as "$"
+- Only player-initiated focus changes interrupt speech; titles and game-driven focus are queued
 
 ### v1.0.0 (Initial Release)
 - Full TOLK integration with screen reader support
