@@ -11,7 +11,7 @@ using HarmonyLib;
 using System.Collections.Generic;
 using System.Linq;
 
-[assembly: MelonInfo(typeof(SlotsAndDaggersAccessibility.AccessibilityMod), "Slots And Daggers Accessibility", "1.0.0", "Accessibility Team")]
+[assembly: MelonInfo(typeof(SlotsAndDaggersAccessibility.AccessibilityMod), "Slots And Daggers Accessibility", "2.0.2", "Accessibility Team")]
 [assembly: MelonGame("Friedemann", "SlotsAndDaggers")]
 
 namespace SlotsAndDaggersAccessibility
@@ -130,7 +130,7 @@ namespace SlotsAndDaggersAccessibility
             // Check for UI focus changes
             CheckUIFocusChanges();
             
-            // Hotkey: P = Player Status (only during gameplay or in modifier shop)
+            // Hotkey: P = Player Status (only during gameplay or in modifier shop/upgradeShop)
             if (UnityEngine.InputSystem.Keyboard.current != null && 
                 UnityEngine.InputSystem.Keyboard.current.pKey.wasPressedThisFrame)
             {
@@ -155,6 +155,41 @@ namespace SlotsAndDaggersAccessibility
                 {
                     AnnouncePlayerStatus();
                 }
+                if(previousGameState ==GameState.UpgradeShop && IsInGameplay())
+                {
+                    MelonLogger.Msg("AnnounceCoins was called");
+                    AnnounceCoins();
+                }
+            }
+            if (UnityEngine.InputSystem.Gamepad.current != null && 
+                UnityEngine.InputSystem.Gamepad.current.leftTrigger.wasPressedThisFrame)
+            {
+                MelonLogger.Msg($"left trigger pressed. State: {previousGameState}");
+                MelonLogger.Msg($"ModifierManager null: {Main.ModifierManager == null}");
+                if (Main.ModifierManager != null)
+                {
+                    MelonLogger.Msg($"ModifierManager active: {Main.ModifierManager.gameObject.activeInHierarchy}");
+                }
+                MelonLogger.Msg($"IsInGameplay: {IsInGameplay()}");
+                
+                // In modifier shop, announce chips only
+                // Check if ModifierManager exists and we're not in active gameplay
+                if (Main.ModifierManager != null && 
+                    Main.ModifierManager.gameObject.activeInHierarchy &&
+                    !IsInGameplay())
+                {
+                    AnnounceChips();
+                }
+                // During gameplay, announce full player status
+                else if (IsInGameplay())
+                {
+                    AnnouncePlayerStatus();
+                }
+                if(previousGameState ==GameState.UpgradeShop && IsInGameplay())
+                {
+                    MelonLogger.Msg("AnnounceCoins was called");
+                    AnnounceCoins();
+                }
             }
             
             // Hotkey: E = Enemy Status (only during gameplay when enemy exists)
@@ -162,6 +197,13 @@ namespace SlotsAndDaggersAccessibility
                 UnityEngine.InputSystem.Keyboard.current.eKey.wasPressedThisFrame)
             {
                 if (IsInGameplay())
+                {
+                    AnnounceEnemyStatus();
+                }
+            }
+            if(UnityEngine.InputSystem.Gamepad.current != null && UnityEngine.InputSystem.Gamepad.current.rightTrigger.wasPressedThisFrame)
+            {
+                if(IsInGameplay())
                 {
                     AnnounceEnemyStatus();
                 }
@@ -179,7 +221,17 @@ namespace SlotsAndDaggersAccessibility
                    previousGameState == GameState.UpgradeShop ||
                    previousGameState == GameState.NewEncounter;
         }
-        
+        private void AnnounceCoins()
+        {
+            if(Main.PlayerInventory ==null)
+            {
+                MelonLogger.Msg("Player inventory is null");
+                SpeakImmediate("coins unavailable");
+                return;
+            }
+            string Status =string.Format("{0}$", Main.PlayerInventory.TotalCoins);
+            SpeakImmediate(Status);
+        }
         private void AnnounceChips()
         {
             MelonLogger.Msg("AnnounceChips called");
@@ -203,7 +255,7 @@ namespace SlotsAndDaggersAccessibility
                 return;
             }
             
-            string status = string.Format("Player: Health {0:F0} out of {1:F0}. Shield {2:F0}. Coins {3}.",
+            string status = string.Format("Player: Health {0:F0} out of {1:F0}. Shield {2:F0}. {3}$.",
                 Main.HealthManager.CurrentHealth,
                 Main.HealthManager.MaxHealth,
                 Main.HealthManager.CurrentShield,
@@ -296,7 +348,7 @@ namespace SlotsAndDaggersAccessibility
                 var modifier = modDongle.Modifier;
                 if (modifier != null)
                 {
-                    string announcement = modifier.Description() + ". Cost: " + modifier.CurrentCost + " coins";
+                    string announcement = modifier.Description() + ". Cost: " + modifier.CurrentCost + " chips";
                     SpeakImmediate(announcement);
                     return;
                 }
@@ -969,7 +1021,7 @@ namespace SlotsAndDaggersAccessibility
                 int cost = (int)costField.GetValue(__instance);
                 
                 // Announce cost after a short delay to let the name/description be read first
-                string announcement = string.Format("Cost: {0} coins", cost);
+                string announcement = string.Format("Cost: {0} $", cost);
                 AccessibilityMod.Speak(announcement, false);
             }
         }
@@ -1286,7 +1338,7 @@ namespace SlotsAndDaggersAccessibility
                     "Game Over. Final score: {0}. High score: {1}. Chips earned this run: {2}. Total chips: {3}. Press Enter to continue.",
                     finalScore, highscore, chipsEarned, totalChips);
 
-                AccessibilityMod.Speak(announcement, true);
+                AccessibilityMod.Speak(announcement, false);
             }
         }
     }
