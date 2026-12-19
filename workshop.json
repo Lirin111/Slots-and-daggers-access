@@ -1,0 +1,76 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Lirin111/LirinsWorkshop/main/catalog/workshop.schema.json",
+  "schemaVersion": 1,
+  "id": "slots-and-daggers-access",
+  "name": "Slots and Daggers Access",
+  "gameName": "Slots and Daggers",
+  "repo": "Slots-and-daggers-access",
+  "description": {
+    "en": "Adds full text-to-speech to Slots and Daggers for totally blind players, with keys to hear the reels, health, coins, inventory and enemies. MelonLoader is installed automatically.",
+    "pl": "Dodaje pełną syntezę mowy do Slots and Daggers dla całkowicie niewidomych graczy, z klawiszami do odczytu bębnów, zdrowia, monet, ekwipunku i przeciwników. MelonLoader instaluje się automatycznie.",
+    "fr": "Ajoute une synthèse vocale complète à Slots and Daggers pour les joueurs totalement aveugles, avec des touches pour entendre les rouleaux, la santé, les pièces, l'inventaire et les ennemis. MelonLoader est installé automatiquement.",
+    "zh-Hant": "為全盲玩家在《Slots and Daggers》中加入完整的文字轉語音，可用按鍵聽取轉輪、生命值、金幣、物品欄與敵人資訊。MelonLoader 會自動安裝。"
+  },
+  "stores": {
+    "steam": [
+      "3631290"
+    ],
+    "gog": [],
+    "epic": []
+  },
+  "gameCheck": {
+    "anyOf": [
+      [
+        "Slots and Daggers.exe"
+      ]
+    ]
+  },
+  "gameExe": "Slots and Daggers.exe",
+  "asset": {
+    "include": [
+      "SlotsAndDaggers-Accessibility-*.zip",
+      "*.zip"
+    ],
+    "exclude": []
+  },
+  "install": {
+    "type": "files",
+    "files": [
+      {
+        "from": "SlotsAndDaggersAccessibilityMod.dll",
+        "to": "Mods/"
+      },
+      {
+        "from": "Tolk.dll",
+        "to": ""
+      },
+      {
+        "from": "nvdaControllerClient64.dll",
+        "to": ""
+      }
+    ],
+    "stripTopFolder": true
+  },
+  "loader": {
+    "name": "MelonLoader",
+    "version": "0.7.2",
+    "architecture": "auto",
+    "included": false
+  },
+  "installedCheck": {
+    "files": [
+      "Mods/SlotsAndDaggersAccessibilityMod.dll"
+    ],
+    "knownHashes": [
+      {
+        "file": "Mods/SlotsAndDaggersAccessibilityMod.dll",
+        "sha256": "31f28f51f47f8b218eb0ed3a1023c54d6d12804fd35e443ea783d02493099c53",
+        "version": "1.0.0"
+      }
+    ]
+  },
+  "processNames": [
+    "Slots and Daggers"
+  ],
+  "readme": "README.md"
+}
