@@ -50,7 +50,7 @@ Uses TOLK (Text Output Library Kit) to support multiple screen readers:
 
 ### Prerequisites
 1. **Slots And Daggers** v1.0.19 or compatible version
-2. **MelonLoader** installed in the game directory
+2. **MelonLoader 0.7.2** (the version this mod was built and tested with) installed in the game directory
    - Download from: https://github.com/LavaGang/MelonLoader/releases
    - Run the MelonLoader installer and point it to your Slots and Daggers executable
 3. **Screen Reader** (one of the following):
