@@ -1,18 +1,18 @@
 using System;
-using System.Collections;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Reflection;
-using MelonLoader;
-using UnityEngine;
-using UnityEngine.UI;
-using UnityEngine.EventSystems;
-using HarmonyLib;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using HarmonyLib;
+using MelonLoader;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
 
-[assembly: MelonInfo(typeof(SlotsAndDaggersAccessibility.AccessibilityMod), "Slots And Daggers Accessibility", "1.0.0", "Accessibility Team")]
+[assembly: MelonInfo(typeof(SlotsAndDaggersAccessibility.AccessibilityMod), "Slots And Daggers Accessibility", "1.1.0", "Accessibility Team")]
 [assembly: MelonGame("Friedemann", "SlotsAndDaggers")]
+// MelonLoader would otherwise apply every patch a second time on top of ApplyPatches()
+[assembly: HarmonyDontPatchAll]
 
 namespace SlotsAndDaggersAccessibility
 {
@@ -36,37 +36,41 @@ namespace SlotsAndDaggersAccessibility
         private static extern void Tolk_Unload();
 
         [DllImport("Tolk.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
-        private static extern bool Tolk_Output([MarshalAs(UnmanagedType.LPWStr)] string text, bool interrupt);
-
-        [DllImport("Tolk.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
         private static extern bool Tolk_Speak([MarshalAs(UnmanagedType.LPWStr)] string text, bool interrupt);
-
-        [DllImport("Tolk.dll", CallingConvention = CallingConvention.Cdecl)]
-        private static extern bool Tolk_Silence();
 
         [DllImport("Tolk.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
         private static extern IntPtr Tolk_DetectScreenReader();
-
-        [DllImport("Tolk.dll", CallingConvention = CallingConvention.Cdecl)]
-        private static extern bool Tolk_HasSpeech();
-
-        [DllImport("Tolk.dll", CallingConvention = CallingConvention.Cdecl)]
-        private static extern bool Tolk_IsSpeaking();
 
         private static bool tolkInitialized = false;
         private static bool useNVDADirect = false;
         private static GameObject lastSelectedObject = null;
         private static string lastAnnouncedText = "";
         private static float lastAnnouncementTime = 0f;
-        private const float ANNOUNCEMENT_COOLDOWN = 0.05f;
+        // Same text arriving twice within this window is treated as a duplicate
+        private const float ANNOUNCEMENT_COOLDOWN = 0.25f;
+
         public static GameState previousGameState = GameState.NoState;
         public static bool suppressNextButtonAnnouncement = false;
         public static float suppressUIFeedbackUntil = 0f;
+        // Drop the next PrintMessageToDisplay (used for the stale "press space to spin" message)
+        public static bool skipNextPrint = false;
+
+        // While > 0, UIFeedbackManager.PrintMessageToDisplay is spoken as a focus announcement
+        // (interrupting, unfiltered). Used for game Select() methods that print the focused item.
+        public static int focusPrintDepth = 0;
+        // While > 0, UIFeedbackManager.PrintMessageToDisplay is not spoken at all
+        // (the mod announces that item itself).
+        public static int suppressPrintDepth = 0;
+
+        // Text to put in front of the next focus announcement (e.g. "Bought X. 5 coins left.")
+        private static string pendingFocusPrefix = null;
+        private static float pendingFocusPrefixTime = 0f;
+        private const float FOCUS_PREFIX_TIMEOUT = 0.5f;
 
         public override void OnInitializeMelon()
         {
             LoggerInstance.Msg("Initializing Slots And Daggers Accessibility Mod...");
-            
+
             // Try NVDA Controller Client first for proper queuing
             try
             {
@@ -89,10 +93,10 @@ namespace SlotsAndDaggersAccessibility
                 {
                     Tolk_Load();
                     tolkInitialized = true;
-                    
+
                     IntPtr srPtr = Tolk_DetectScreenReader();
                     string screenReaderName = srPtr != IntPtr.Zero ? Marshal.PtrToStringUni(srPtr) : "None";
-                    
+
                     LoggerInstance.Msg($"TOLK initialized successfully. Screen reader detected: {screenReaderName}");
                     Speak("Slots And Daggers Accessibility Mod loaded successfully", true);
                 }
@@ -102,17 +106,29 @@ namespace SlotsAndDaggersAccessibility
                 }
             }
 
-            // Apply Harmony patches
-            try
+            ApplyPatches();
+        }
+
+        // Patch each class separately so that a single broken patch (e.g. after a game update)
+        // doesn't prevent all the others from being applied.
+        private void ApplyPatches()
+        {
+            int ok = 0, failed = 0;
+            foreach (Type type in typeof(AccessibilityMod).Assembly.GetTypes())
             {
-                LoggerInstance.Msg("Applying Harmony patches...");
-                HarmonyInstance.PatchAll();
-                LoggerInstance.Msg("Harmony patches applied successfully");
+                if (!type.GetCustomAttributes(typeof(HarmonyPatch), false).Any()) continue;
+                try
+                {
+                    HarmonyInstance.CreateClassProcessor(type).Patch();
+                    ok++;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    LoggerInstance.Error($"Failed to apply patch {type.Name}: {ex.Message}");
+                }
             }
-            catch (Exception ex)
-            {
-                LoggerInstance.Error($"Failed to apply Harmony patches: {ex.Message}");
-            }
+            LoggerInstance.Msg($"Harmony patches applied: {ok} succeeded, {failed} failed");
         }
 
         public override void OnDeinitializeMelon()
@@ -127,50 +143,95 @@ namespace SlotsAndDaggersAccessibility
 
         public override void OnUpdate()
         {
-            // Check for UI focus changes
+            TrackUserInput();
+            MouseControl.Update();
             CheckUIFocusChanges();
-            
-            // Hotkey: P = Player Status (only during gameplay or in modifier shop)
-            if (UnityEngine.InputSystem.Keyboard.current != null && 
-                UnityEngine.InputSystem.Keyboard.current.pKey.wasPressedThisFrame)
+            FlushStaleFocusPrefix();
+            CoinTracker.Tick();
+            CoinGainAnnouncer.Tick();
+            WheelStopAnnouncer.Poll();
+            HandleHotkeys();
+        }
+
+        // ============================
+        // User input tracking
+        // ============================
+
+        // Focus changes shortly after a key/button press come from the player and interrupt
+        // speech. Focus changes the game makes on its own (new screen, after combat...) are
+        // queued so they don't cut off what was being said.
+        private static float lastUserInputTime = -100f;
+        private const float USER_INPUT_WINDOW = 0.4f;
+
+        public static bool RecentUserInput => Time.unscaledTime - lastUserInputTime < USER_INPUT_WINDOW;
+
+        private static void TrackUserInput()
+        {
+            var keyboard = UnityEngine.InputSystem.Keyboard.current;
+            if (keyboard != null && keyboard.anyKey.wasPressedThisFrame)
             {
-                MelonLogger.Msg($"P key pressed. State: {previousGameState}");
-                MelonLogger.Msg($"ModifierManager null: {Main.ModifierManager == null}");
-                if (Main.ModifierManager != null)
+                lastUserInputTime = Time.unscaledTime;
+                return;
+            }
+            var gamepad = UnityEngine.InputSystem.Gamepad.current;
+            if (gamepad == null) return;
+            if (gamepad.dpad.up.wasPressedThisFrame || gamepad.dpad.down.wasPressedThisFrame ||
+                gamepad.dpad.left.wasPressedThisFrame || gamepad.dpad.right.wasPressedThisFrame ||
+                gamepad.buttonSouth.wasPressedThisFrame || gamepad.buttonEast.wasPressedThisFrame ||
+                gamepad.buttonNorth.wasPressedThisFrame || gamepad.buttonWest.wasPressedThisFrame ||
+                gamepad.startButton.wasPressedThisFrame || gamepad.selectButton.wasPressedThisFrame ||
+                gamepad.leftStick.ReadValue().sqrMagnitude > 0.25f || gamepad.rightStick.ReadValue().sqrMagnitude > 0.25f)
+            {
+                lastUserInputTime = Time.unscaledTime;
+            }
+        }
+
+        // ============================
+        // Hotkeys
+        // ============================
+
+        private void HandleHotkeys()
+        {
+            var keyboard = UnityEngine.InputSystem.Keyboard.current;
+            var gamepad = UnityEngine.InputSystem.Gamepad.current;
+
+            // F2 = toggle the mouse (disabled by default, see MouseControl)
+            if (keyboard != null && keyboard.f2Key.wasPressedThisFrame)
+            {
+                MouseControl.Toggle();
+            }
+
+            // P / left trigger = player status (coins only in the upgrade shop, chips in the modifier shop)
+            bool statusPressed = (keyboard != null && keyboard.pKey.wasPressedThisFrame) ||
+                                 (gamepad != null && gamepad.leftTrigger.wasPressedThisFrame);
+            // E / right trigger = enemy status
+            bool enemyPressed = (keyboard != null && keyboard.eKey.wasPressedThisFrame) ||
+                                (gamepad != null && gamepad.rightTrigger.wasPressedThisFrame);
+
+            if (statusPressed)
+            {
+                if (previousGameState == GameState.UpgradeShop)
                 {
-                    MelonLogger.Msg($"ModifierManager active: {Main.ModifierManager.gameObject.activeInHierarchy}");
+                    AnnounceCoins();
                 }
-                MelonLogger.Msg($"IsInGameplay: {IsInGameplay()}");
-                
-                // In modifier shop, announce chips only
-                // Check if ModifierManager exists and we're not in active gameplay
-                if (Main.ModifierManager != null && 
-                    Main.ModifierManager.gameObject.activeInHierarchy &&
-                    !IsInGameplay())
-                {
-                    AnnounceChips();
-                }
-                // During gameplay, announce full player status
                 else if (IsInGameplay())
                 {
                     AnnouncePlayerStatus();
                 }
-            }
-            
-            // Hotkey: E = Enemy Status (only during gameplay when enemy exists)
-            if (UnityEngine.InputSystem.Keyboard.current != null && 
-                UnityEngine.InputSystem.Keyboard.current.eKey.wasPressedThisFrame)
-            {
-                if (IsInGameplay())
+                else if (Main.ModifierManager != null && Main.ModifierManager.gameObject.activeInHierarchy)
                 {
-                    AnnounceEnemyStatus();
+                    AnnounceChips();
                 }
             }
+
+            if (enemyPressed && IsInGameplay())
+            {
+                AnnounceEnemyStatus();
+            }
         }
-        
-        private bool IsInGameplay()
+
+        private static bool IsInGameplay()
         {
-            // Check if we're in active gameplay states
             return previousGameState == GameState.Spinning ||
                    previousGameState == GameState.ExecutingSlots ||
                    previousGameState == GameState.UsePowerUps ||
@@ -179,39 +240,57 @@ namespace SlotsAndDaggersAccessibility
                    previousGameState == GameState.UpgradeShop ||
                    previousGameState == GameState.NewEncounter;
         }
-        
-        private void AnnounceChips()
+
+        // Values formatted the way the game displays them on screen
+        public static int PlayerDisplay(float value) => Mathf.FloorToInt(value);
+        public static int EnemyDisplay(float value) => Mathf.CeilToInt(value);
+
+        // Coins are shown as "$" in the game
+        public static string Money(int amount) => amount + "$";
+
+        public static string Plural(int count, string singular, string plural = null)
         {
-            MelonLogger.Msg("AnnounceChips called");
+            return count == 1 ? singular : (plural ?? singular + "s");
+        }
+
+        private void AnnounceCoins()
+        {
             if (Main.PlayerInventory == null)
             {
-                MelonLogger.Msg("PlayerInventory is null");
+                SpeakImmediate("Coins unavailable");
+                return;
+            }
+            int coins = CoinTracker.ProjectedTotal;
+            SpeakImmediate(Money(coins));
+        }
+
+        private void AnnounceChips()
+        {
+            if (Main.PlayerInventory == null)
+            {
                 SpeakImmediate("Chips unavailable");
                 return;
             }
-            
-            string status = string.Format("Chips: {0}", Main.PlayerInventory.Chips);
-            MelonLogger.Msg($"Announcing: {status}");
-            SpeakImmediate(status);
+            int chips = Main.PlayerInventory.Chips;
+            SpeakImmediate($"{chips} {Plural(chips, "chip")}");
         }
-        
+
         private void AnnouncePlayerStatus()
         {
-            if (Main.HealthManager == null || Main.PlayerInventory == null)
+            var hm = Main.HealthManager;
+            if (hm == null || Main.PlayerInventory == null)
             {
                 SpeakImmediate("Player status unavailable");
                 return;
             }
-            
-            string status = string.Format("Player: Health {0:F0} out of {1:F0}. Shield {2:F0}. Coins {3}.",
-                Main.HealthManager.CurrentHealth,
-                Main.HealthManager.MaxHealth,
-                Main.HealthManager.CurrentShield,
-                Main.PlayerInventory.TotalCoins);
-            
+
+            int coins = CoinTracker.ProjectedTotal;
+            string status = $"Health {PlayerDisplay(hm.CurrentHealth)} of {PlayerDisplay(hm.MaxHealth)}. " +
+                            $"Shield {PlayerDisplay(hm.CurrentShield)}. " +
+                            $"{Money(coins)}.";
             SpeakImmediate(status);
         }
-        
+
         private void AnnounceEnemyStatus()
         {
             if (Main.EncounterManager == null || Main.EncounterManager.CurrentEncounter == null)
@@ -219,52 +298,98 @@ namespace SlotsAndDaggersAccessibility
                 SpeakImmediate("No enemy");
                 return;
             }
-            
+
             var encounter = Main.EncounterManager.CurrentEncounter;
-            string status = string.Format("Enemy: {0}. Health {1:F0} out of {2:F0}",
+            var sb = new StringBuilder();
+            sb.AppendFormat("{0}. Health {1} of {2}",
                 encounter.name.Replace("(Clone)", "").Trim(),
-                encounter.CurrentHealth,
-                encounter.FullHealth);
-            
-            // Add shield information
+                EnemyDisplay(encounter.CurrentHealth),
+                EnemyDisplay(encounter.FullHealth));
+
             if (encounter.CurrentShield > 0)
             {
-                status += string.Format(". Shield {0:F0}", encounter.CurrentShield);
+                sb.AppendFormat(". Shield {0}", EnemyDisplay(encounter.CurrentShield));
             }
-            
-            // Add attack intention information
-            float physAttack = encounter.CurrentAttackStrengthPhysical;
-            float magAttack = encounter.CurrentAttackStrengthMagical;
-            
-            if (physAttack > 0 || magAttack > 0)
+
+            if (encounter.PoisonSum > 0)
             {
-                status += ". Next attack: ";
-                if (physAttack > 0)
-                {
-                    status += string.Format("Physical {0:F0}", physAttack);
-                }
-                if (magAttack > 0)
-                {
-                    if (physAttack > 0) status += ", ";
-                    status += string.Format("Magical {0:F0}", magAttack);
-                }
+                sb.AppendFormat(". Poisoned {0}", Mathf.CeilToInt(encounter.PoisonSum));
             }
-            
-            SpeakImmediate(status);
+
+            try
+            {
+                int stuns = Traverse.Create(encounter).Field("stuns").GetValue<int>();
+                if (stuns > 0) sb.Append(". Stunned");
+            }
+            catch { }
+
+            string intent = DescribeNextAction(encounter);
+            if (!string.IsNullOrEmpty(intent))
+            {
+                sb.Append(". Next: ").Append(intent);
+            }
+
+            SpeakImmediate(sb.ToString());
         }
+
+        private static string DescribeNextAction(Encounter encounter)
+        {
+            Encounter.SpecialAction action;
+            try
+            {
+                action = encounter.GetNextAction();
+            }
+            catch
+            {
+                return null;
+            }
+            if (action == null) return null;
+
+            switch (action.type)
+            {
+                case Encounter.SpecialAction.Type.Attack:
+                    var parts = new List<string>();
+                    // The game floors attack strength before hitting
+                    int phys = Mathf.FloorToInt(action.physicalStrength);
+                    int mag = Mathf.FloorToInt(action.magicalStrength);
+                    if (phys > 0 && action.physicalAttacks > 0)
+                        parts.Add(action.physicalAttacks > 1 ? $"{action.physicalAttacks} physical attacks of {phys}" : $"physical attack {phys}");
+                    if (mag > 0 && action.magicalAttacks > 0)
+                        parts.Add(action.magicalAttacks > 1 ? $"{action.magicalAttacks} magical attacks of {mag}" : $"magical attack {mag}");
+                    return parts.Count > 0 ? string.Join(", ", parts.ToArray()) : null;
+                case Encounter.SpecialAction.Type.Shield:
+                    return "raise shield";
+                case Encounter.SpecialAction.Type.Heal:
+                    return "heal";
+                case Encounter.SpecialAction.Type.SpawnCoins:
+                    return "drop coins";
+                case Encounter.SpecialAction.Type.StealCoins:
+                    return $"steal {Money(action.stealCoinsAmount)}";
+                case Encounter.SpecialAction.Type.CurseWheels:
+                    return "curse wheels";
+                case Encounter.SpecialAction.Type.CurseSymbol:
+                    return "curse a symbol";
+                default:
+                    return action.type.ToString();
+            }
+        }
+
+        // ============================
+        // UI focus
+        // ============================
 
         private void CheckUIFocusChanges()
         {
             if (EventSystem.current == null) return;
 
             GameObject currentSelected = EventSystem.current.currentSelectedGameObject;
-            
+
             if (currentSelected != lastSelectedObject && currentSelected != null)
             {
                 lastSelectedObject = currentSelected;
-                
+
                 // Don't announce UI during splash screen/loading or when no proper game state
-                if (previousGameState == GameState.SplashScreen || 
+                if (previousGameState == GameState.SplashScreen ||
                     previousGameState == GameState.NoState ||
                     Main.GameManager == null ||
                     Main.GameManager.CurrentGameState == GameState.SplashScreen ||
@@ -272,107 +397,125 @@ namespace SlotsAndDaggersAccessibility
                 {
                     return;
                 }
-                
-                // Check if we should suppress this announcement
+
                 if (suppressNextButtonAnnouncement)
                 {
                     suppressNextButtonAnnouncement = false;
                     return;
                 }
-                
-                MelonLogger.Msg($"[UI] Selected object: {currentSelected.name}, Components: {string.Join(", ", currentSelected.GetComponents<Component>().Select(c => c.GetType().Name))}");
+
                 AnnounceUIElement(currentSelected);
             }
+        }
+
+        public static void SetFocusPrefix(string prefix)
+        {
+            pendingFocusPrefix = prefix;
+            pendingFocusPrefixTime = Time.unscaledTime;
+        }
+
+        private static string TakeFocusPrefix()
+        {
+            string prefix = pendingFocusPrefix;
+            pendingFocusPrefix = null;
+            return string.IsNullOrEmpty(prefix) ? "" : prefix + " ";
+        }
+
+        // If focus didn't move after e.g. a purchase, still speak the pending message
+        private static void FlushStaleFocusPrefix()
+        {
+            if (pendingFocusPrefix != null && Time.unscaledTime - pendingFocusPrefixTime > FOCUS_PREFIX_TIMEOUT)
+            {
+                SpeakImmediate(TakeFocusPrefix());
+            }
+        }
+
+        // Announcement for the newly focused item. Interrupts only if the player just pressed
+        // something; focus moved by the game itself is queued behind what's being said.
+        public static void SpeakFocus(string text)
+        {
+            text = TakeFocusPrefix() + text;
+            if (RecentUserInput)
+                SpeakImmediate(text);
+            else
+                Speak(text, false);
+        }
+
+        public static string SymbolName(SlotSymbol symbol)
+        {
+            if (symbol == null) return "";
+            string name = null;
+            try { name = symbol.displayNameLocalized?.GetLocalizedString(); } catch { }
+            return string.IsNullOrEmpty(name) ? symbol.DisplayName : name;
         }
 
         private void AnnounceUIElement(GameObject obj)
         {
             if (obj == null) return;
 
-            // Check for mod dongle (modifier shop)
+            // Modifier shop. Description() already contains the chip cost.
             var modDongle = obj.GetComponent<ModDongle>();
-            if (modDongle != null)
+            if (modDongle != null && modDongle.Modifier != null)
             {
                 var modifier = modDongle.Modifier;
-                if (modifier != null)
-                {
-                    string announcement = modifier.Description() + ". Cost: " + modifier.CurrentCost + " coins";
-                    SpeakImmediate(announcement);
-                    return;
-                }
+                string level = modifier.CurrentLevel >= modifier.maxLevel
+                    ? "Maxed out"
+                    : $"Level {modifier.CurrentLevel} of {modifier.maxLevel}";
+                SpeakFocus(modifier.Description() + ". " + level);
+                return;
             }
 
-            // Check for upgrade shop option - don't announce here, UIFeedbackManager handles it
             var upgradeShopOption = obj.GetComponent<UpgradeShopOption>();
             if (upgradeShopOption != null)
             {
-                // Upgrade shop announcements are handled by UIFeedbackManager, don't announce the button itself
+                SpeakFocus(DescribeUpgradeShopOption(upgradeShopOption));
                 return;
             }
 
-            // Check for progress icon
+            // Symbol inventory (upgrade shop / symbol removal). The game only prints the
+            // description, so add the name.
+            var inventoryIcon = obj.GetComponent<SlotSymbolInventoryIcon>();
+            if (inventoryIcon != null && inventoryIcon.SlotSymbol != null)
+            {
+                var symbol = inventoryIcon.SlotSymbol;
+                string text = $"{SymbolName(symbol)}, level {symbol.CurrentLevel}. {symbol.GetDescription()}";
+                if (Main.UpgradeShopManager != null && Main.UpgradeShopManager.SlotRemovalModeActive)
+                {
+                    text = "Remove " + text;
+                }
+                SpeakFocus(text);
+                return;
+            }
+
             var progressIcon = obj.GetComponent<ProgressIcon>();
             if (progressIcon != null)
             {
-                // Access private fields using reflection
-                var displayNameField = typeof(ProgressIcon).GetField("displayName", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var descriptionField = typeof(ProgressIcon).GetField("description", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                var unlockedField = typeof(ProgressIcon).GetField("unlocked", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-                
-                if (displayNameField != null)
+                var t = Traverse.Create(progressIcon);
+                string displayName = t.Field("displayName").GetValue<string>();
+                if (displayName != null)
                 {
-                    string displayName = displayNameField.GetValue(progressIcon) as string;
-                    string description = descriptionField?.GetValue(progressIcon) as string;
-                    bool unlocked = unlockedField != null && (bool)unlockedField.GetValue(progressIcon);
-                    
+                    string description = t.Field("description").GetValue<string>();
+                    bool unlocked = t.Field("unlocked").GetValue<bool>();
+
                     string announcement = displayName;
                     if (!unlocked)
-                    {
-                        announcement += " - Locked";
-                    }
+                        announcement += ". Locked";
                     else if (!string.IsNullOrEmpty(description))
-                    {
                         announcement += ". " + description;
-                    }
-                    
-                    SpeakImmediate(announcement);
+
+                    SpeakFocus(announcement);
                     return;
                 }
             }
 
-            // Check for level selection button - don't announce here, patches handle it
-            var levelSelectButton = obj.GetComponent<LevelSelectButton>();
-            if (levelSelectButton != null)
+            // These announce themselves through their game Select() methods (see patches below)
+            if (obj.GetComponent<LevelSelectButton>() != null ||
+                obj.GetComponent<EquipmentSelectionButton>() != null ||
+                obj.GetComponent<PowerUpButton>() != null)
             {
-                // Level announcements are handled by patches, don't announce the button itself
                 return;
             }
 
-            // Check for equipment selection button - don't announce here, patches handle it
-            var equipmentButton = obj.GetComponent<EquipmentSelectionButton>();
-            if (equipmentButton != null)
-            {
-                // Equipment announcements are handled by patches, don't announce the button itself
-                return;
-            }
-
-            // Check for power-up button - don't announce here, patch handles it
-            var powerUpButton = obj.GetComponent<PowerUpButton>();
-            if (powerUpButton != null)
-            {
-                // Power-up announcements are handled by PowerUpButton_SelectButton_Patch
-                return;
-            }
-
-            // Check for slot symbol inventory icon - don't announce these
-            var slotSymbolIcon = obj.GetComponent<SlotSymbolInventoryIcon>();
-            if (slotSymbolIcon != null)
-            {
-                // Don't announce inventory icons
-                return;
-            }
-
-            // Check for slider
             var slider = obj.GetComponent<Slider>();
             if (slider != null)
             {
@@ -381,13 +524,10 @@ namespace SlotsAndDaggersAccessibility
                 {
                     sliderName = obj.name.Replace("Slider", "").Replace("slider", "");
                 }
-                float percentage = (slider.value / (slider.maxValue - slider.minValue)) * 100f;
-                string announcement = string.Format("{0}: {1:F0}%", sliderName, percentage);
-                SpeakImmediate(announcement);
+                SpeakFocus(string.Format("{0}: {1}%", sliderName, SliderPercent(slider)));
                 return;
             }
 
-            // Check for toggle
             var toggle = obj.GetComponent<Toggle>();
             if (toggle != null)
             {
@@ -396,13 +536,10 @@ namespace SlotsAndDaggersAccessibility
                 {
                     toggleName = obj.name.Replace("Toggle", "").Replace("toggle", "");
                 }
-                string state = toggle.isOn ? "On" : "Off";
-                string announcement = string.Format("{0}: {1}", toggleName, state);
-                SpeakImmediate(announcement);
+                SpeakFocus(string.Format("{0}: {1}", toggleName, toggle.isOn ? "On" : "Off"));
                 return;
             }
 
-            // Check for dropdown
             var dropdown = obj.GetComponent<TMPro.TMP_Dropdown>();
             if (dropdown != null)
             {
@@ -411,9 +548,10 @@ namespace SlotsAndDaggersAccessibility
                 {
                     dropdownName = obj.name.Replace("Dropdown", "").Replace("dropdown", "");
                 }
-                string selectedOption = dropdown.options[dropdown.value].text;
-                string announcement = string.Format("{0}: {1}", dropdownName, selectedOption);
-                SpeakImmediate(announcement);
+                string selectedOption = dropdown.value >= 0 && dropdown.value < dropdown.options.Count
+                    ? dropdown.options[dropdown.value].text
+                    : "";
+                SpeakFocus(string.Format("{0}: {1}", dropdownName, selectedOption));
                 return;
             }
 
@@ -423,39 +561,78 @@ namespace SlotsAndDaggersAccessibility
                 string buttonText = GetButtonText(obj);
 
                 // Don't announce the STOP button (start/stop spinning button)
-                if (!string.IsNullOrEmpty(buttonText) && buttonText.ToUpper().Contains("STOP"))
+                if (string.IsNullOrEmpty(buttonText) || buttonText.ToUpper().Contains("STOP"))
                 {
                     return;
                 }
 
-                if (!string.IsNullOrEmpty(buttonText))
+                string announcement = buttonText;
+                var hm = Main.HealthManager;
+                if (hm != null)
                 {
-                    // Check if this is a health/shield display and add values
-                    string announcement = buttonText;
-                    
-                    if (Main.HealthManager != null)
+                    string lowerText = buttonText.ToLower();
+                    string lowerName = obj.name.ToLower();
+                    if (lowerText.Contains("health") || lowerText.Contains("hp") || lowerName.Contains("health"))
                     {
-                        // Check if button text contains health or shield keywords
-                        string lowerText = buttonText.ToLower();
-                        if (lowerText.Contains("health") || lowerText.Contains("hp") || obj.name.ToLower().Contains("health"))
-                        {
-                            announcement = string.Format("{0}: {1:F0} out of {2:F0}", 
-                                buttonText, 
-                                Main.HealthManager.CurrentHealth, 
-                                Main.HealthManager.MaxHealth);
-                        }
-                        else if (lowerText.Contains("shield") || obj.name.ToLower().Contains("shield"))
-                        {
-                            announcement = string.Format("{0}: {1:F0}", 
-                                buttonText, 
-                                Main.HealthManager.CurrentShield);
-                        }
+                        announcement = $"{buttonText}: {PlayerDisplay(hm.CurrentHealth)} of {PlayerDisplay(hm.MaxHealth)}";
                     }
-                    
-                    // UI elements should interrupt and speak immediately (no ", button" suffix)
-                    SpeakImmediate(announcement);
+                    else if (lowerText.Contains("shield") || lowerName.Contains("shield"))
+                    {
+                        announcement = $"{buttonText}: {PlayerDisplay(hm.CurrentShield)}";
+                    }
                 }
+
+                if (!button.interactable)
+                {
+                    announcement += ", unavailable";
+                }
+
+                SpeakFocus(announcement);
             }
+        }
+
+        public static string DescribeUpgradeShopOption(UpgradeShopOption option)
+        {
+            var t = Traverse.Create(option);
+            string name = t.Field("displayName").GetValue<string>() ?? option.name;
+            string description = t.Field("description").GetValue<string>();
+            int cost = t.Field("upgradeCost").GetValue<int>();
+            bool isLevelUp = t.Field("isLevelUpOption").GetValue<bool>();
+            string type = t.Field("type").GetValue()?.ToString();
+
+            var sb = new StringBuilder(name);
+            if (isLevelUp) sb.Append(", level up");
+
+            if (option.HasBeenBought)
+            {
+                sb.Append(". Bought");
+                return sb.ToString();
+            }
+            if (!option.interactivityEnabled)
+            {
+                sb.Append(". Unavailable");
+            }
+
+            int coins = Main.PlayerInventory != null ? Main.PlayerInventory.TotalCoins : 0;
+            // Reroll and removal descriptions already contain their price
+            if (type != "RemoveSymbol" && type != "RemovePowerUp" && type != "Reroll")
+            {
+                sb.AppendFormat(". Costs {0}", Money(cost));
+            }
+            if (coins < cost) sb.Append(", can't afford");
+
+            if (!string.IsNullOrEmpty(description))
+            {
+                sb.Append(". ").Append(description);
+            }
+            return sb.ToString();
+        }
+
+        public static int SliderPercent(Slider slider)
+        {
+            float range = slider.maxValue - slider.minValue;
+            if (range <= 0f) return 0;
+            return Mathf.RoundToInt((slider.value - slider.minValue) / range * 100f);
         }
 
         private string GetUIElementLabel(GameObject obj)
@@ -464,7 +641,6 @@ namespace SlotsAndDaggersAccessibility
             Transform parent = obj.transform.parent;
             if (parent != null)
             {
-                // Check all children of parent for a label
                 foreach (Transform child in parent)
                 {
                     var tmp = child.GetComponent<TMPro.TextMeshProUGUI>();
@@ -474,52 +650,49 @@ namespace SlotsAndDaggersAccessibility
                     }
                 }
             }
-            
-            // Try to get from the object itself
+
             var tmpSelf = obj.GetComponentInChildren<TMPro.TextMeshProUGUI>();
             if (tmpSelf != null && !string.IsNullOrEmpty(tmpSelf.text))
             {
                 return tmpSelf.text;
             }
-            
+
             return null;
         }
 
         private string GetButtonText(GameObject obj)
         {
-            // Try to get text from TextMeshProUGUI
             var tmp = obj.GetComponentInChildren<TMPro.TextMeshProUGUI>();
             if (tmp != null && !string.IsNullOrEmpty(tmp.text))
             {
                 return CleanButtonText(tmp.text);
             }
 
-            // Try to get text from Unity UI Text
             var text = obj.GetComponentInChildren<UnityEngine.UI.Text>();
             if (text != null && !string.IsNullOrEmpty(text.text))
             {
                 return CleanButtonText(text.text);
             }
 
-            // Use object name as fallback
             return CleanButtonText(obj.name);
         }
 
         private string CleanButtonText(string text)
         {
             if (string.IsNullOrEmpty(text)) return text;
-            
-            // Remove common prefixes
+
             text = text.Replace("Button Icon ", "");
             text = text.Replace("Button ", "");
             text = text.Replace("button icon ", "");
             text = text.Replace("button ", "");
-            
-            // Remove (Clone) suffix
             text = text.Replace("(Clone)", "");
-            
+
             return text.Trim();
         }
+
+        // ============================
+        // Speech
+        // ============================
 
         // Speak immediately, interrupting current speech (for UI elements)
         public static void SpeakImmediate(string text)
@@ -529,18 +702,20 @@ namespace SlotsAndDaggersAccessibility
             try
             {
                 string cleanText = CleanText(text);
-                if (!string.IsNullOrEmpty(cleanText))
+                if (string.IsNullOrEmpty(cleanText)) return;
+
+                MelonLogger.Msg($"[SPEAK!] State: {previousGameState} | Text: {cleanText}");
+                if (useNVDADirect)
                 {
-                    if (useNVDADirect)
-                    {
-                        nvdaController_cancelSpeech();
-                        nvdaController_speakText(cleanText);
-                    }
-                    else if (tolkInitialized)
-                    {
-                        Tolk_Speak(cleanText, true);
-                    }
+                    nvdaController_cancelSpeech();
+                    nvdaController_speakText(cleanText);
                 }
+                else if (tolkInitialized)
+                {
+                    Tolk_Speak(cleanText, true);
+                }
+                lastAnnouncedText = text;
+                lastAnnouncementTime = Time.unscaledTime;
             }
             catch (Exception ex)
             {
@@ -548,13 +723,13 @@ namespace SlotsAndDaggersAccessibility
             }
         }
 
-        // Speak - let NVDA handle speech priorities based on user settings
+        // Queued speech (interrupt optional)
         public static void Speak(string text, bool interrupt = false)
         {
             if (string.IsNullOrEmpty(text)) return;
 
             // Prevent duplicate announcements within cooldown period
-            if (text == lastAnnouncedText && Time.time - lastAnnouncementTime < ANNOUNCEMENT_COOLDOWN)
+            if (text == lastAnnouncedText && Time.unscaledTime - lastAnnouncementTime < ANNOUNCEMENT_COOLDOWN)
             {
                 return;
             }
@@ -562,29 +737,24 @@ namespace SlotsAndDaggersAccessibility
             try
             {
                 string cleanText = CleanText(text);
-                if (!string.IsNullOrEmpty(cleanText))
-                {
-                    // Log what's being spoken, current game state, and call stack
-                    var stackTrace = new System.Diagnostics.StackTrace(1, true);
-                    var callerFrame = stackTrace.GetFrame(0);
-                    string caller = callerFrame != null ? $"{callerFrame.GetMethod().DeclaringType?.Name}.{callerFrame.GetMethod().Name}" : "Unknown";
-                    MelonLogger.Msg($"[SPEAK] State: {previousGameState} | Interrupt: {interrupt} | Caller: {caller} | Text: {cleanText}");
+                if (string.IsNullOrEmpty(cleanText)) return;
 
-                    if (useNVDADirect)
+                MelonLogger.Msg($"[SPEAK] State: {previousGameState} | Interrupt: {interrupt} | Text: {cleanText}");
+
+                if (useNVDADirect)
+                {
+                    if (interrupt)
                     {
-                        if (interrupt)
-                        {
-                            nvdaController_cancelSpeech();
-                        }
-                        nvdaController_speakText(cleanText);
+                        nvdaController_cancelSpeech();
                     }
-                    else if (tolkInitialized)
-                    {
-                        Tolk_Speak(cleanText, interrupt);
-                    }
-                    lastAnnouncedText = text;
-                    lastAnnouncementTime = Time.time;
+                    nvdaController_speakText(cleanText);
                 }
+                else if (tolkInitialized)
+                {
+                    Tolk_Speak(cleanText, interrupt);
+                }
+                lastAnnouncedText = text;
+                lastAnnouncementTime = Time.unscaledTime;
             }
             catch (Exception ex)
             {
@@ -592,28 +762,366 @@ namespace SlotsAndDaggersAccessibility
             }
         }
 
+        // Strips rich text tags and turns line breaks into sentence breaks
         private static string CleanText(string text)
         {
-            // Simple HTML tag removal without regex
-            string cleanText = text;
-            while (cleanText.IndexOf('<') >= 0 && cleanText.IndexOf('>') > cleanText.IndexOf('<'))
+            var sb = new StringBuilder(text.Length);
+            int i = 0;
+            while (i < text.Length)
             {
-                int start = cleanText.IndexOf('<');
-                int end = cleanText.IndexOf('>', start);
-                cleanText = cleanText.Remove(start, end - start + 1);
+                char c = text[i];
+                if (c == '<')
+                {
+                    int end = text.IndexOf('>', i + 1);
+                    if (end > i)
+                    {
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                sb.Append(c);
+                i++;
             }
-            return cleanText.Trim();
+
+            var lines = sb.ToString()
+                          .Split(new[] { '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries)
+                          .Select(l => l.Trim())
+                          .Where(l => l.Length > 0)
+                          .ToList();
+            var result = new StringBuilder();
+            for (int n = 0; n < lines.Count; n++)
+            {
+                result.Append(lines[n]);
+                if (n < lines.Count - 1)
+                {
+                    char last = lines[n][lines[n].Length - 1];
+                    result.Append(char.IsPunctuation(last) ? " " : ". ");
+                }
+            }
+            return result.ToString().Trim();
+        }
+    }
+
+    // ============================
+    // Coin tracking
+    // ============================
+
+    // Coins are spawned as physics objects and only enter the inventory a bit later, so
+    // PlayerInventory.TotalCoins lags behind. Track coins that are on their way.
+    public static class CoinTracker
+    {
+        private static int pending = 0;
+        private static float lastSpawnTime = 0f;
+        private const float PENDING_TIMEOUT = 5f;
+
+        public static void AddPending(int amount)
+        {
+            if (amount <= 0) return;
+            pending += amount;
+            lastSpawnTime = Time.unscaledTime;
         }
 
-        public static void SpeakDelayed(string text, float delay, bool interrupt = false)
+        public static void CoinArrived()
         {
-            MelonCoroutines.Start(SpeakDelayedCoroutine(text, delay, interrupt));
+            if (pending > 0) pending--;
         }
 
-        private static IEnumerator SpeakDelayedCoroutine(string text, float delay, bool interrupt)
+        // Coins that hit the max-coin cap never arrive; forget about them after a while
+        public static void Tick()
         {
-            yield return new WaitForSeconds(delay);
-            Speak(text, interrupt);
+            if (pending > 0 && Time.unscaledTime - lastSpawnTime > PENDING_TIMEOUT)
+            {
+                pending = 0;
+            }
+        }
+
+        public static int ProjectedTotal
+        {
+            get
+            {
+                var inv = Main.PlayerInventory;
+                if (inv == null) return 0;
+                int total = inv.TotalCoins + pending;
+                return inv.MaxCoins > 0 ? Mathf.Min(total, inv.MaxCoins) : total;
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(UIFeedbackManager), "SpawnCoinsInternal")]
+    public class UIFeedbackManager_SpawnCoinsInternal_Patch
+    {
+        static void Prefix(int amount)
+        {
+            CoinTracker.AddPending(amount);
+            if (SpinResults.Collecting)
+                SpinResults.AddCoins(amount);
+            else
+                CoinGainAnnouncer.Add(amount);
+        }
+    }
+
+    [HarmonyPatch(typeof(UIFeedbackManager), "SpawnCoinsFromAbove")]
+    public class UIFeedbackManager_SpawnCoinsFromAbove_Patch
+    {
+        static void Prefix(int amount)
+        {
+            if (Main.GameManager != null &&
+                Main.GameManager.CurrentGameState != GameState.GameOver &&
+                Main.GameManager.CurrentGameState != GameState.NoGameSession)
+            {
+                CoinTracker.AddPending(amount);
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(PlayerInventory), "AddCoin")]
+    public class PlayerInventory_AddCoin_Patch
+    {
+        static void Postfix()
+        {
+            CoinTracker.CoinArrived();
+        }
+    }
+
+    // Coins gained outside slot execution (enemy defeat reward, quick kill bonus, power-ups,
+    // refunds...). Gains arriving close together are combined into one announcement.
+    public static class CoinGainAnnouncer
+    {
+        private static int amount = 0;
+        private static float lastAddTime = 0f;
+        private const float QUIET_TIME = 0.8f;
+
+        public static void Add(int coins)
+        {
+            var state = AccessibilityMod.previousGameState;
+            if (coins <= 0 || state == GameState.NoState || state == GameState.SplashScreen ||
+                state == GameState.EquipmentSelect || state == GameState.StartNewGame ||
+                state == GameState.GameOver || state == GameState.NoGameSession)
+            {
+                return;
+            }
+            amount += coins;
+            lastAddTime = Time.unscaledTime;
+        }
+
+        public static void Tick()
+        {
+            if (amount > 0 && Time.unscaledTime - lastAddTime > QUIET_TIME)
+            {
+                AccessibilityMod.Speak($"Gained {AccessibilityMod.Money(amount)}. Total {AccessibilityMod.Money(CoinTracker.ProjectedTotal)}", false);
+                amount = 0;
+            }
+        }
+    }
+
+    // Announces the symbol of each wheel as it stops, using the game's final pick (which can
+    // differ from what Stop() returned when a lucky roll overwrites the outcome).
+    public static class WheelStopAnnouncer
+    {
+        public static bool lucky, critical, megaCritical;
+        private static int announced = 0;
+
+        public static void Reset()
+        {
+            announced = 0;
+            lucky = critical = megaCritical = false;
+        }
+
+        public static void Poll()
+        {
+            var swm = Main.SpinnerWheelManager;
+            if (swm == null || AccessibilityMod.previousGameState != GameState.Spinning) return;
+
+            var picked = Traverse.Create(swm).Field("pickedSymbols").GetValue<List<SlotSymbol>>();
+            if (picked == null) return;
+            if (picked.Count < announced) announced = 0;
+            if (picked.Count == announced) return;
+
+            var sb = new StringBuilder();
+            if (lucky && announced > 0) sb.Append("Lucky! ");
+            var names = new List<string>();
+            for (int i = announced; i < picked.Count; i++)
+            {
+                names.Add(AccessibilityMod.SymbolName(picked[i]));
+            }
+            sb.Append(string.Join(", ", names.ToArray()));
+            // The lucky roll happens on the first wheel, before the other wheels are forced
+            if (lucky && announced == 0) sb.Append(". Lucky!");
+            if (megaCritical) sb.Append(". Mega critical!");
+            else if (critical) sb.Append(". Critical!");
+
+            announced = picked.Count;
+            lucky = critical = megaCritical = false;
+            AccessibilityMod.Speak(sb.ToString(), false);
+        }
+    }
+
+    // A blind player doesn't use the mouse, but the game reacts to the (invisible) pointer:
+    // hovering selects buttons, so items moving or growing under a resting pointer steal focus.
+    // The mouse is disabled while the game runs; F2 toggles it back.
+    public static class MouseControl
+    {
+        private static bool mouseEnabled = false;
+        private static float nextCheck = 0f;
+
+        // Re-checked every second in case the device is re-added
+        public static void Update()
+        {
+            if (mouseEnabled || Time.unscaledTime < nextCheck) return;
+            nextCheck = Time.unscaledTime + 1f;
+            foreach (var device in UnityEngine.InputSystem.InputSystem.devices)
+            {
+                if (device is UnityEngine.InputSystem.Mouse && device.enabled)
+                {
+                    UnityEngine.InputSystem.InputSystem.DisableDevice(device);
+                    MelonLogger.Msg("Mouse disabled (F2 to toggle)");
+                }
+            }
+        }
+
+        public static void Toggle()
+        {
+            mouseEnabled = !mouseEnabled;
+            foreach (var device in UnityEngine.InputSystem.InputSystem.devices)
+            {
+                if (!(device is UnityEngine.InputSystem.Mouse)) continue;
+                if (mouseEnabled) UnityEngine.InputSystem.InputSystem.EnableDevice(device);
+                else UnityEngine.InputSystem.InputSystem.DisableDevice(device);
+            }
+            AccessibilityMod.SpeakImmediate(mouseEnabled ? "Mouse enabled" : "Mouse disabled");
+        }
+    }
+
+    // ============================
+    // Spin results
+    // ============================
+
+    // Collects what actually happened while the slots executed, measured from the game state
+    // (health/shield/coin changes), instead of re-computing the game's damage formulas.
+    // Announced once when the ExecutingSlots phase ends.
+    public static class SpinResults
+    {
+        public static bool Collecting => AccessibilityMod.previousGameState == GameState.ExecutingSlots;
+
+        private static int attackSymbols, coinSymbols, healSymbols, shieldSymbols, respinSymbols;
+        private static bool attackCrit, coinCrit, healCrit, shieldCrit;
+
+        private static float damageDealt;
+        private static int hits;
+        private static int coinsGained;
+        private static float healed;
+        private static bool maxHealthIncreased;
+        private static bool healedAtFullHealth;
+        private static float shieldGained;
+
+        public static void CountAttackSymbol(int symbolCount) { attackSymbols++; attackCrit |= symbolCount >= 3; }
+        public static void CountCoinSymbol(int symbolCount) { coinSymbols++; coinCrit |= symbolCount >= 3; }
+        public static void CountHealSymbol(int symbolCount)
+        {
+            healSymbols++;
+            healCrit |= symbolCount >= 3;
+            var hm = Main.HealthManager;
+            if (hm != null && hm.CurrentHealth >= hm.MaxHealth) healedAtFullHealth = true;
+        }
+        public static void CountShieldSymbol(int symbolCount) { shieldSymbols++; shieldCrit |= symbolCount >= 3; }
+        public static void CountRespinSymbol() { respinSymbols++; }
+
+        public static void AddDamage(float amount) { damageDealt += amount; hits++; }
+        public static void AddCoins(int amount) { if (Collecting) coinsGained += amount; }
+        public static void AddHealing(float amount) { healed += amount; }
+        public static void MaxHealthIncreased() { maxHealthIncreased = true; }
+        public static void AddShield(float amount) { shieldGained += amount; }
+
+        public static void AnnounceAndReset()
+        {
+            var hm = Main.HealthManager;
+            var encounter = Main.EncounterManager != null ? Main.EncounterManager.CurrentEncounter : null;
+
+            if (attackSymbols > 0 || hits > 0)
+            {
+                var sb = new StringBuilder();
+                if (attackSymbols > 0) sb.AppendFormat("{0} {1}. ", attackSymbols, AccessibilityMod.Plural(attackSymbols, "attack"));
+                if (attackCrit) sb.Append("Critical! ");
+                sb.AppendFormat("{0} damage. ", Mathf.RoundToInt(damageDealt));
+                if (encounter != null)
+                {
+                    if (encounter.Defeated || encounter.CurrentHealth <= 0f)
+                    {
+                        sb.Append("Enemy defeated.");
+                    }
+                    else
+                    {
+                        sb.AppendFormat("Enemy health {0}", AccessibilityMod.EnemyDisplay(encounter.CurrentHealth));
+                        if (encounter.CurrentShield > 0f)
+                            sb.AppendFormat(", shield {0}", AccessibilityMod.EnemyDisplay(encounter.CurrentShield));
+                    }
+                }
+                AccessibilityMod.Speak(sb.ToString(), false);
+            }
+
+            if (coinSymbols > 0 || coinsGained > 0)
+            {
+                var sb = new StringBuilder();
+                if (coinSymbols > 0) sb.AppendFormat("{0} coin {1}. ", coinSymbols, AccessibilityMod.Plural(coinSymbols, "symbol"));
+                if (coinCrit) sb.Append("Critical! ");
+                sb.AppendFormat("Gained {0}. ", AccessibilityMod.Money(coinsGained));
+                sb.AppendFormat("Total {0}", AccessibilityMod.Money(CoinTracker.ProjectedTotal));
+                var inv = Main.PlayerInventory;
+                if (inv != null && inv.MaxCoins > 0 && CoinTracker.ProjectedTotal >= inv.MaxCoins)
+                    sb.Append(", coin limit reached");
+                AccessibilityMod.Speak(sb.ToString(), false);
+            }
+
+            if (healSymbols > 0 || healed >= 1f)
+            {
+                var sb = new StringBuilder();
+                if (healSymbols > 0) sb.AppendFormat("{0} heal {1}. ", healSymbols, AccessibilityMod.Plural(healSymbols, "symbol"));
+                if (healCrit) sb.Append("Critical! ");
+                if (maxHealthIncreased) sb.Append("Max health increased. ");
+                int healedRounded = Mathf.RoundToInt(healed);
+                if (healedRounded > 0)
+                    sb.AppendFormat("Healed {0}. ", healedRounded);
+                else if (healedAtFullHealth)
+                    sb.Append("Already at full health. ");
+                if (hm != null)
+                    sb.AppendFormat("Health {0} of {1}", AccessibilityMod.PlayerDisplay(hm.CurrentHealth), AccessibilityMod.PlayerDisplay(hm.MaxHealth));
+                AccessibilityMod.Speak(sb.ToString(), false);
+            }
+
+            if (shieldSymbols > 0 || shieldGained >= 1f)
+            {
+                var sb = new StringBuilder();
+                if (shieldSymbols > 0) sb.AppendFormat("{0} shield {1}. ", shieldSymbols, AccessibilityMod.Plural(shieldSymbols, "symbol"));
+                if (shieldCrit) sb.Append("Critical! ");
+                sb.AppendFormat("Gained {0} shield. ", Mathf.RoundToInt(shieldGained));
+                if (hm != null)
+                {
+                    sb.AppendFormat("Shield {0}", AccessibilityMod.PlayerDisplay(hm.CurrentShield));
+                    if (!Main.BalancingConfig.ignoreMaxShield && hm.CurrentShield >= hm.MaxShield)
+                        sb.Append(", full");
+                }
+                AccessibilityMod.Speak(sb.ToString(), false);
+            }
+
+            if (respinSymbols > 0)
+            {
+                AccessibilityMod.Speak($"{respinSymbols} respin {AccessibilityMod.Plural(respinSymbols, "symbol")}. Spinning again.", false);
+            }
+
+            Reset();
+        }
+
+        public static void Reset()
+        {
+            attackSymbols = coinSymbols = healSymbols = shieldSymbols = respinSymbols = 0;
+            attackCrit = coinCrit = healCrit = shieldCrit = false;
+            damageDealt = 0f;
+            hits = 0;
+            coinsGained = 0;
+            healed = 0f;
+            maxHealthIncreased = false;
+            healedAtFullHealth = false;
+            shieldGained = 0f;
         }
     }
 
@@ -621,589 +1129,500 @@ namespace SlotsAndDaggersAccessibility
     // Harmony Patches
     // ============================
 
-    // Patch GameManager.SwitchState to announce game state changes
+    // Track game state. This is a prefix so the state is already up to date while the game runs
+    // its state-enter callbacks (which can heal, deal damage or switch state again).
     [HarmonyPatch(typeof(GameManager), "SwitchState")]
     public class GameManager_SwitchState_Patch
     {
-        static void Postfix(GameState newState, GameManager __instance)
+        static void Prefix(GameState newState)
         {
-            // If we're ending the ExecutingSlots phase, announce all accumulated results
             if (AccessibilityMod.previousGameState == GameState.ExecutingSlots && newState != GameState.ExecutingSlots)
             {
-                // Announce all accumulated symbol results in order
-                SlotSymbolAttack_Execute_Patch.AnnounceTotalDamage();
-                SlotSymbolCoin_Execute_Patch.AnnounceTotalCoins();
-                SlotSymbolHeal_Execute_Patch.AnnounceTotalHealing();
-                SlotSymbolShield_Execute_Patch.AnnounceTotalShields();
-                SlotSymbolRespin_Execute_Patch.AnnounceRespins();
-
-                // Suppress UIFeedbackManager announcements for 1 second to avoid duplicate symbol lists
+                SpinResults.AnnounceAndReset();
+                // Skip the game's own per-symbol messages that follow; we just summarized them
                 AccessibilityMod.suppressUIFeedbackUntil = Time.time + 1f;
             }
+            else if (newState == GameState.ExecutingSlots && AccessibilityMod.previousGameState != GameState.ExecutingSlots)
+            {
+                SpinResults.Reset();
+            }
 
-            // Update previous state
             AccessibilityMod.previousGameState = newState;
-            
-            string announcement = GetGameStateAnnouncement(newState);
-            if (!string.IsNullOrEmpty(announcement))
-            {
-                // Don't interrupt during combat flow - let messages finish
-                bool shouldInterrupt = newState == GameState.LevelSelect || 
-                                      newState == GameState.EquipmentSelect ||
-                                      newState == GameState.NewLevel ||
-                                      newState == GameState.NewEncounter ||
-                                      newState == GameState.GameOver ||
-                                      newState == GameState.GameWon ||
-                                      newState == GameState.NoGameSession;
-                AccessibilityMod.Speak(announcement, shouldInterrupt);
-            }
-        }
 
-        private static string GetGameStateAnnouncement(GameState state)
-        {
-            // Most state announcements are handled by UIFeedbackManager which uses localized text
-            // Only announce states that don't have UI feedback
-            switch (state)
+            // Most state announcements come from UIFeedbackManager, which uses localized text
+            if (newState == GameState.SplashScreen)
             {
-                case GameState.SplashScreen:
-                    // Read the game title from the UI if available, otherwise minimal announcement
-                    return "Loading...";
-                // Don't announce these - UIFeedbackManager handles them with localized text
-                case GameState.LevelSelect:
-                case GameState.EquipmentSelect:
-                case GameState.NewLevel:
-                case GameState.NewEncounter:
-                case GameState.Spinning:
-                case GameState.ExecutingSlots:
-                case GameState.PlayerAttack:
-                case GameState.EncounterAttack:
-                case GameState.UsePowerUps:
-                case GameState.EncounterDefeat:
-                case GameState.UpgradeShop:
-                case GameState.GameOver:
-                case GameState.GameWon:
-                case GameState.NoGameSession:
-                    return null;
-                default:
-                    return null;
+                AccessibilityMod.Speak("Loading...", true);
             }
         }
     }
 
-    // Patch StartStopButton - disabled, no need to announce activation
-    // Users already hear the button text from CheckUIFocusChanges
-    /*
-    [HarmonyPatch(typeof(StartStopButton), "SelectButton")]
-    public class StartStopButton_SelectButton_Patch
-    {
-        static void Postfix(StartStopButton __instance)
-        {
-            AccessibilityMod.Speak("Spin button activated", false);
-        }
-    }
-    */
-
-    // Patch SlotSymbolAttack execution to announce attack results
+    // Symbol execution counters. ExecuteCoroutine is an iterator, so these postfixes run when the
+    // coroutine is created (before it executes) - only use them for counting, not for values.
     [HarmonyPatch(typeof(SlotSymbolAttack), "ExecuteCoroutine", new Type[] { typeof(int), typeof(Vector3), typeof(SpinnerWheel), typeof(int) })]
     public class SlotSymbolAttack_Execute_Patch
     {
-        private static float totalPhysDamage = 0;
-        private static float totalMagDamage = 0;
-        private static int attackCount = 0;
-        private static bool hasCritical = false;
-
-        static void Postfix(SlotSymbolAttack __instance, int symbolCount)
+        static void Postfix(SlotSymbol __instance, int symbolCount)
         {
-            // Calculate actual damage including all modifiers
-            float physDamage = __instance.CurrentStrengthPhysical;
-            float magDamage = __instance.CurrentStrengthMagical;
-
-            // Add shield and coin bonuses
-            physDamage += __instance.CurrentPhysicalDamagePerShield * Main.HealthManager.CurrentShield;
-            magDamage += __instance.CurrentMagicalDamagePerShield * Main.HealthManager.CurrentShield;
-            physDamage += __instance.CurrentPhysicalDamagePerCoin * (float)Main.PlayerInventory.TotalCoins;
-            magDamage += __instance.CurrentMagicalDamagePerCoin * (float)Main.PlayerInventory.TotalCoins;
-
-            // Apply critical multipliers
-            if (symbolCount == 3)
-            {
-                physDamage *= 3f;
-                magDamage *= 3f;
-                hasCritical = true;
-            }
-            else if (symbolCount == 5)
-            {
-                physDamage *= 15f;
-                magDamage *= 15f;
-                hasCritical = true;
-            }
-
-            // Accumulate damage
-            totalPhysDamage += physDamage;
-            totalMagDamage += magDamage;
-            attackCount++;
-        }
-
-        // This will be called at end of spin
-        public static void AnnounceTotalDamage()
-        {
-            if (attackCount > 0)
-            {
-                string announcement = string.Format("{0} Attack{1}. ", attackCount, attackCount > 1 ? "s" : "");
-
-                if (totalPhysDamage > 0)
-                {
-                    announcement += string.Format("Physical: {0:F0}. ", totalPhysDamage);
-                }
-
-                if (totalMagDamage > 0)
-                {
-                    announcement += string.Format("Magical: {0:F0}. ", totalMagDamage);
-                }
-
-                if (hasCritical)
-                {
-                    announcement += "Critical! ";
-                }
-
-                // Announce enemy health after attacks
-                if (Main.EncounterManager != null && Main.EncounterManager.CurrentEncounter != null)
-                {
-                    announcement += string.Format("Enemy health: {0:F0}", Main.EncounterManager.CurrentEncounter.CurrentHealth);
-                }
-
-                AccessibilityMod.Speak(announcement, false);
-
-                // Reset counters
-                totalPhysDamage = 0;
-                totalMagDamage = 0;
-                attackCount = 0;
-                hasCritical = false;
-            }
+            if (!__instance.IsNested) SpinResults.CountAttackSymbol(symbolCount);
         }
     }
 
-    // Patch SlotSymbolCoin execution to announce coin gains
     [HarmonyPatch(typeof(SlotSymbolCoin), "ExecuteCoroutine", new Type[] { typeof(int), typeof(Vector3), typeof(SpinnerWheel), typeof(int) })]
     public class SlotSymbolCoin_Execute_Patch
     {
-        private static int totalCoins = 0;
-        private static int coinCount = 0;
-        private static bool hasCritical = false;
-
-        static void Postfix(SlotSymbolCoin __instance, int symbolCount)
+        static void Postfix(SlotSymbol __instance, int symbolCount)
         {
-            int coinValue = Mathf.CeilToInt(__instance.AnalysisOnlyBaseCoinValue);
-
-            if (symbolCount == 3)
-            {
-                coinValue *= __instance.AnalysisOnlyMultiplierCritical;
-                hasCritical = true;
-            }
-            else if (symbolCount == 5)
-            {
-                coinValue *= __instance.AnalysisOnlyMultiplierCritical * 5;
-                hasCritical = true;
-            }
-
-            totalCoins += coinValue;
-            coinCount++;
-        }
-
-        public static void AnnounceTotalCoins()
-        {
-            if (coinCount > 0)
-            {
-                string announcement = string.Format("{0} Coin symbol{1}. Gained: {2}. ",
-                    coinCount, coinCount > 1 ? "s" : "", totalCoins);
-
-                if (hasCritical)
-                {
-                    announcement += "Critical! ";
-                }
-
-                announcement += string.Format("Total: {0}", Main.PlayerInventory.TotalCoins);
-
-                AccessibilityMod.Speak(announcement, false);
-
-                totalCoins = 0;
-                coinCount = 0;
-                hasCritical = false;
-            }
+            if (!__instance.IsNested) SpinResults.CountCoinSymbol(symbolCount);
         }
     }
 
-    // Patch SlotSymbolHeal execution to announce healing
     [HarmonyPatch(typeof(SlotSymbolHeal), "ExecuteCoroutine", new Type[] { typeof(int), typeof(Vector3), typeof(SpinnerWheel), typeof(int) })]
     public class SlotSymbolHeal_Execute_Patch
     {
-        private static float totalHeal = 0;
-        private static int healCount = 0;
-        private static bool hasCritical = false;
-
-        static void Postfix(SlotSymbolHeal __instance, int symbolCount)
+        static void Postfix(SlotSymbol __instance, int symbolCount)
         {
-            float healValue = __instance.AnalysisOnlyBaseHeal;
-
-            if (symbolCount == 3)
-            {
-                healValue *= __instance.AnalysisOnlyMultiplierCritical;
-                hasCritical = true;
-            }
-            else if (symbolCount == 5)
-            {
-                healValue *= __instance.AnalysisOnlyMultiplierCritical * 5;
-                hasCritical = true;
-            }
-
-            healValue *= Main.MultiplierManager.CurrentMultiplierHeal;
-
-            totalHeal += healValue;
-            healCount++;
-        }
-
-        public static void AnnounceTotalHealing()
-        {
-            if (healCount > 0)
-            {
-                string announcement = string.Format("{0} Heal symbol{1}. Healed: {2:F0}. ",
-                    healCount, healCount > 1 ? "s" : "", totalHeal);
-
-                if (hasCritical)
-                {
-                    announcement += "Critical! ";
-                }
-
-                if (Main.HealthManager != null)
-                {
-                    announcement += string.Format("Health: {0:F0} out of {1:F0}",
-                        Main.HealthManager.CurrentHealth,
-                        Main.HealthManager.MaxHealth);
-                }
-
-                AccessibilityMod.Speak(announcement, false);
-
-                totalHeal = 0;
-                healCount = 0;
-                hasCritical = false;
-            }
+            if (!__instance.IsNested) SpinResults.CountHealSymbol(symbolCount);
         }
     }
 
-    // Patch SlotSymbolShield execution to announce shield gains
     [HarmonyPatch(typeof(SlotSymbolShield), "ExecuteCoroutine", new Type[] { typeof(int), typeof(Vector3), typeof(SpinnerWheel), typeof(int) })]
     public class SlotSymbolShield_Execute_Patch
     {
-        private static int shieldCount = 0;
-        private static bool hasCritical = false;
-
-        static void Postfix(SlotSymbolShield __instance, int symbolCount)
+        static void Postfix(SlotSymbol __instance, int symbolCount)
         {
-            if (symbolCount == 3 || symbolCount == 5)
-            {
-                hasCritical = true;
-            }
-            shieldCount++;
-        }
-
-        public static void AnnounceTotalShields()
-        {
-            if (shieldCount > 0)
-            {
-                string announcement = string.Format("{0} Shield symbol{1}. ",
-                    shieldCount, shieldCount > 1 ? "s" : "");
-
-                if (hasCritical)
-                {
-                    announcement += "Critical! ";
-                }
-
-                if (Main.HealthManager != null)
-                {
-                    announcement += string.Format("Total shields: {0:F0}", Main.HealthManager.CurrentShield);
-                }
-
-                AccessibilityMod.Speak(announcement, false);
-
-                shieldCount = 0;
-                hasCritical = false;
-            }
+            if (!__instance.IsNested) SpinResults.CountShieldSymbol(symbolCount);
         }
     }
 
-    // Patch SlotSymbolRespin execution to announce respins
     [HarmonyPatch(typeof(SlotSymbolRespin), "ExecuteCoroutine", new Type[] { typeof(int), typeof(Vector3), typeof(SpinnerWheel), typeof(int) })]
     public class SlotSymbolRespin_Execute_Patch
     {
-        private static int respinCount = 0;
-
-        static void Postfix(SlotSymbolRespin __instance)
+        static void Postfix(SlotSymbol __instance)
         {
-            respinCount++;
-        }
-
-        public static void AnnounceRespins()
-        {
-            if (respinCount > 0)
-            {
-                string announcement = string.Format("{0} Respin symbol{1}. Spinning again.",
-                    respinCount, respinCount > 1 ? "s" : "");
-
-                AccessibilityMod.Speak(announcement, false);
-
-                respinCount = 0;
-            }
+            if (!__instance.IsNested) SpinResults.CountRespinSymbol();
         }
     }
 
-    // Patch UpgradeShopOption.Select to announce cost
-    [HarmonyPatch(typeof(UpgradeShopOption), "Select")]
-    public class UpgradeShopOption_Select_Patch
+    // Damage dealt to the enemy, measured from its health + shield before and after the hit
+    [HarmonyPatch(typeof(Encounter), "Hit", new Type[] { typeof(float), typeof(float), typeof(bool), typeof(int), typeof(bool) })]
+    public class Encounter_Hit_Patch
     {
-        static void Postfix(UpgradeShopOption __instance)
+        static void Prefix(Encounter __instance, out float __state)
         {
-            // Get the cost using reflection
-            var costField = typeof(UpgradeShopOption).GetField("upgradeCost", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            if (costField != null)
+            __state = __instance.CurrentHealth + __instance.CurrentShield;
+        }
+
+        static void Postfix(Encounter __instance, float __state)
+        {
+            float damage = Mathf.Max(0f, __state - (__instance.CurrentHealth + __instance.CurrentShield));
+
+            if (SpinResults.Collecting)
             {
-                int cost = (int)costField.GetValue(__instance);
-                
-                // Announce cost after a short delay to let the name/description be read first
-                string announcement = string.Format("Cost: {0} coins", cost);
-                AccessibilityMod.Speak(announcement, false);
+                SpinResults.AddDamage(damage);
+                return;
             }
+
+            // Hits outside slot execution (attack phase, power-ups)
+            string announcement = $"{Mathf.RoundToInt(damage)} damage. ";
+            if (__instance.Defeated || __instance.CurrentHealth <= 0f)
+                announcement += "Enemy defeated.";
+            else
+                announcement += $"Enemy health {AccessibilityMod.EnemyDisplay(__instance.CurrentHealth)}";
+            AccessibilityMod.Speak(announcement, false);
         }
     }
 
-    // Patch HealthManager.AddHealth to announce health changes
+    // Healing, measured (AddHealth is clamped to max health by the game)
     [HarmonyPatch(typeof(HealthManager), "AddHealth")]
     public class HealthManager_AddHealth_Patch
     {
+        static void Prefix(HealthManager __instance, out float __state) => __state = __instance.CurrentHealth;
+
+        static void Postfix(HealthManager __instance, float __state) => HealthChange.Report(__instance, __instance.CurrentHealth - __state);
+    }
+
+    [HarmonyPatch(typeof(HealthManager), "HealFully")]
+    public class HealthManager_HealFully_Patch
+    {
+        static void Prefix(HealthManager __instance, out float __state) => __state = __instance.CurrentHealth;
+
+        static void Postfix(HealthManager __instance, float __state) => HealthChange.Report(__instance, __instance.CurrentHealth - __state);
+    }
+
+    public static class HealthChange
+    {
+        public static void Report(HealthManager hm, float gained)
+        {
+            if (gained <= 0f) return;
+
+            if (SpinResults.Collecting)
+            {
+                SpinResults.AddHealing(gained);
+                return;
+            }
+
+            // Healing during loading, new runs and after a won fight (full heal) isn't news
+            var state = AccessibilityMod.previousGameState;
+            if (state != GameState.Spinning && state != GameState.UsePowerUps &&
+                state != GameState.PlayerAttack && state != GameState.EncounterAttack)
+            {
+                return;
+            }
+
+            int rounded = Mathf.RoundToInt(gained);
+            if (rounded <= 0) return;
+            AccessibilityMod.Speak($"Healed {rounded}. Health {AccessibilityMod.PlayerDisplay(hm.CurrentHealth)} of {AccessibilityMod.PlayerDisplay(hm.MaxHealth)}", false);
+        }
+    }
+
+    [HarmonyPatch(typeof(HealthManager), "IncreaseMaxHealth")]
+    public class HealthManager_IncreaseMaxHealth_Patch
+    {
         static void Postfix(HealthManager __instance, float amount)
         {
-            if (amount > 0)
+            if (amount <= 0f) return;
+            if (SpinResults.Collecting)
             {
-                // Don't announce during slot execution to avoid interruptions
-                if (AccessibilityMod.previousGameState != GameState.ExecutingSlots)
-                {
-                    AccessibilityMod.Speak("Gained " + amount.ToString("F0") + " health. Current health: " + __instance.CurrentHealth.ToString("F0") + " out of " + __instance.MaxHealth.ToString("F0"), false);
-                }
+                SpinResults.MaxHealthIncreased();
+                return;
+            }
+            if (AccessibilityMod.previousGameState == GameState.UsePowerUps ||
+                AccessibilityMod.previousGameState == GameState.UpgradeShop)
+            {
+                AccessibilityMod.Speak($"Max health increased to {AccessibilityMod.PlayerDisplay(__instance.MaxHealth)}", false);
             }
         }
     }
 
-    // AddCoins and TakeDamage patches removed - method signatures don't match
-
-    // Patch HealthManager.AddShields to announce shield gains
+    // Shield gains, measured (the game caps shield at the current max shield)
     [HarmonyPatch(typeof(HealthManager), "AddShields")]
     public class HealthManager_AddShields_Patch
     {
-        static void Postfix(HealthManager __instance, float amount)
+        static void Prefix(HealthManager __instance, out float __state) => __state = __instance.CurrentShield;
+
+        static void Postfix(HealthManager __instance, float amount, float __state)
         {
-            // Don't announce during slot execution to avoid interruptions
-            if (AccessibilityMod.previousGameState != GameState.ExecutingSlots)
+            float gained = Mathf.Max(0f, __instance.CurrentShield - __state);
+
+            if (SpinResults.Collecting)
             {
-                AccessibilityMod.Speak($"Gained {amount:F0} shield. Current shield: {__instance.CurrentShield:F0}", false);
+                SpinResults.AddShield(gained);
+                return;
             }
+
+            if (amount <= 0f) return;
+            int rounded = Mathf.RoundToInt(gained);
+            string announcement = rounded > 0
+                ? $"Gained {rounded} shield. Shield {AccessibilityMod.PlayerDisplay(__instance.CurrentShield)}"
+                : $"Shield already full at {AccessibilityMod.PlayerDisplay(__instance.CurrentShield)}";
+            AccessibilityMod.Speak(announcement, false);
         }
     }
 
-    // Patch HealthManager.AttackPlayer to announce damage taken
+    // Damage taken. The game calls this once for the physical and once for the magical part of
+    // an enemy attack; shields only absorb physical damage.
     [HarmonyPatch(typeof(HealthManager), "AttackPlayer", new Type[] { typeof(float), typeof(float) })]
     public class HealthManager_AttackPlayer_Patch
     {
-        static void Prefix(HealthManager __instance, float physicalStrength, float magicalStrength, out float __state)
+        public struct Snapshot
         {
-            // Store health before attack
-            __state = __instance.CurrentHealth;
+            public float health;
+            public float shield;
         }
 
-        static void Postfix(HealthManager __instance, float physicalStrength, float magicalStrength, float __state)
+        static void Prefix(HealthManager __instance, out Snapshot __state)
         {
-            float healthLost = __state - __instance.CurrentHealth;
-            if (healthLost > 0)
+            __state = new Snapshot { health = __instance.CurrentHealth, shield = __instance.CurrentShield };
+        }
+
+        static void Postfix(HealthManager __instance, float physicalStrength, float magicalStrength, Snapshot __state)
+        {
+            if (physicalStrength <= 0f && magicalStrength <= 0f) return;
+
+            float healthLost = Mathf.Max(0f, __state.health - __instance.CurrentHealth);
+            float shieldLost = Mathf.Max(0f, __state.shield - __instance.CurrentShield);
+            int total = Mathf.RoundToInt(healthLost + shieldLost);
+            int absorbed = Mathf.RoundToInt(shieldLost);
+
+            string kind = physicalStrength > 0f ? "Physical hit" : "Magical hit";
+            var sb = new StringBuilder();
+            sb.AppendFormat("{0}, {1} damage", kind, total);
+            if (absorbed > 0)
             {
-                // Don't announce during slot execution to avoid interruptions
-                if (AccessibilityMod.previousGameState != GameState.ExecutingSlots)
-                {
-                    // Just announce the damage number
-                    string announcement = string.Format("{0:F0}", healthLost);
-                    
-                    if (__instance.CurrentShield > 0)
-                    {
-                        announcement += string.Format(". Shield: {0:F0}", __instance.CurrentShield);
-                    }
-                    
-                    announcement += string.Format(". Health: {0:F0}", __instance.CurrentHealth);
-                    
-                    AccessibilityMod.Speak(announcement, false);
-                }
+                if (absorbed >= total) sb.Append(", all blocked by shield");
+                else sb.AppendFormat(", {0} blocked by shield", absorbed);
             }
+            sb.AppendFormat(". Health {0}", AccessibilityMod.PlayerDisplay(__instance.CurrentHealth));
+            if (__state.shield > 0f)
+            {
+                sb.AppendFormat(", shield {0}", AccessibilityMod.PlayerDisplay(__instance.CurrentShield));
+            }
+            AccessibilityMod.Speak(sb.ToString(), false);
         }
     }
 
-    // NOTE: PlayerInventory.AddCoins, Encounter.Setup, and Encounter.Hit patches removed
-    // due to method signature mismatches in the net35 game assembly
-
-    // Patch UIFeedbackManager.PrintMessageToDisplay to speak UI messages
+    // Speak UI messages
     [HarmonyPatch(typeof(UIFeedbackManager), "PrintMessageToDisplay")]
     public class UIFeedbackManager_PrintMessage_Patch
     {
         static void Postfix(string message)
         {
-            if (!string.IsNullOrEmpty(message))
+            if (string.IsNullOrEmpty(message)) return;
+
+            if (AccessibilityMod.suppressPrintDepth > 0)
             {
-                // Log all messages for debugging
-                MelonLogger.Msg($"[UIFeedback-Display] State: {AccessibilityMod.previousGameState} | Suppress until: {AccessibilityMod.suppressUIFeedbackUntil} | Time: {Time.time} | Message: {message}");
-
-                // Filter out specific messages we don't want to hear (case-insensitive)
-                string messageLower = message.ToLower();
-                if (messageLower.Contains("executing!") || messageLower.Contains("stop") || messageLower.Contains("enemy attacking"))
-                {
-                    MelonLogger.Msg("[UIFeedback-Display] Filtered out");
-                    return;
-                }
-
-                // Suppress messages right after announcing results (to skip duplicate symbol lists)
-                if (Time.time < AccessibilityMod.suppressUIFeedbackUntil)
-                {
-                    MelonLogger.Msg("[UIFeedback-Display] Suppressed by time window");
-                    return;
-                }
-
-                // During power-up selection, don't announce power-up descriptions or costs
-                // (PowerUpButton patch handles the full announcement when navigating)
-                if (AccessibilityMod.previousGameState == GameState.UsePowerUps)
-                {
-                    MelonLogger.Msg("[UIFeedback-Display] Suppressed (PowerUps state)");
-                    return;
-                }
-
-                // Don't announce UI feedback during slot execution to avoid interruptions
-                if (AccessibilityMod.previousGameState != GameState.ExecutingSlots)
-                {
-                    MelonLogger.Msg("[UIFeedback-Display] Speaking message");
-                    AccessibilityMod.Speak(message, false);
-                }
-                else
-                {
-                    MelonLogger.Msg("[UIFeedback-Display] Suppressed (ExecutingSlots state)");
-                }
+                return;
             }
+
+            // Description of a focused item (level, equipment, inventory symbol...)
+            if (AccessibilityMod.focusPrintDepth > 0)
+            {
+                AccessibilityMod.SpeakFocus(message);
+                return;
+            }
+
+            MelonLogger.Msg($"[UIFeedback-Display] State: {AccessibilityMod.previousGameState} | Message: {message}");
+
+            if (AccessibilityMod.skipNextPrint)
+            {
+                AccessibilityMod.skipNextPrint = false;
+                return;
+            }
+
+            // Loading and game over: the game prints leftover descriptions here (e.g. a power-up
+            // under the mouse). The game over summary is announced by its own patch.
+            var state = AccessibilityMod.previousGameState;
+            if (state == GameState.NoState || state == GameState.SplashScreen ||
+                state == GameState.GameOver || state == GameState.NoGameSession)
+            {
+                return;
+            }
+
+            // Filter out spammy status messages. "STOP" is matched only as a short message so
+            // descriptions that merely contain the word aren't dropped.
+            string messageLower = message.Trim().ToLower();
+            if (messageLower.Contains("executing!") ||
+                messageLower.Contains("enemy attacking") ||
+                (messageLower.Length <= 10 && messageLower.Contains("stop")))
+            {
+                return;
+            }
+
+            // Suppress the game's per-symbol messages right after we announced the spin summary
+            if (Time.time < AccessibilityMod.suppressUIFeedbackUntil)
+            {
+                return;
+            }
+
+            // During power-up selection, PowerUpButton patch handles the announcement
+            if (AccessibilityMod.previousGameState == GameState.UsePowerUps)
+            {
+                return;
+            }
+
+            // Don't announce UI feedback during slot execution (summarized at the end)
+            if (AccessibilityMod.previousGameState == GameState.ExecutingSlots)
+            {
+                return;
+            }
+
+            AccessibilityMod.Speak(message, false);
         }
     }
 
-    // Patch UIFeedbackManager.PrintMessageToTitleDisplay for title announcements
     [HarmonyPatch(typeof(UIFeedbackManager), "PrintMessageToTitleDisplay")]
     public class UIFeedbackManager_PrintTitle_Patch
     {
         static void Postfix(string message)
         {
-            if (!string.IsNullOrEmpty(message))
+            if (string.IsNullOrEmpty(message)) return;
+
+            MelonLogger.Msg($"[UIFeedback-Title] State: {AccessibilityMod.previousGameState} | Message: {message}");
+
+            if (Time.time < AccessibilityMod.suppressUIFeedbackUntil)
             {
-                // Log all title messages for debugging
-                MelonLogger.Msg($"[UIFeedback-Title] State: {AccessibilityMod.previousGameState} | Suppress until: {AccessibilityMod.suppressUIFeedbackUntil} | Time: {Time.time} | Message: {message}");
+                return;
+            }
 
-                // Suppress messages right after announcing results (to skip duplicate symbol lists)
-                if (Time.time < AccessibilityMod.suppressUIFeedbackUntil)
-                {
-                    MelonLogger.Msg("[UIFeedback-Title] Suppressed by time window");
-                    return;
-                }
-
-                // Don't announce title messages during slot execution to avoid interruptions
-                if (AccessibilityMod.previousGameState != GameState.ExecutingSlots &&
-                    AccessibilityMod.previousGameState != GameState.UsePowerUps &&
-                    AccessibilityMod.previousGameState != GameState.PlayerAttack &&
-                    AccessibilityMod.previousGameState != GameState.EncounterAttack)
-                {
-                    MelonLogger.Msg("[UIFeedback-Title] Speaking message");
-                    AccessibilityMod.Speak(message, true);
-                }
-                else
-                {
-                    MelonLogger.Msg("[UIFeedback-Title] Suppressed by game state");
-                }
+            if (AccessibilityMod.previousGameState != GameState.ExecutingSlots &&
+                AccessibilityMod.previousGameState != GameState.UsePowerUps &&
+                AccessibilityMod.previousGameState != GameState.PlayerAttack &&
+                AccessibilityMod.previousGameState != GameState.EncounterAttack)
+            {
+                AccessibilityMod.Speak(message, false);
             }
         }
     }
 
-    // Patch PowerUpsManager to announce power-up selection
-    [HarmonyPatch(typeof(PowerUpsManager), "ShowPowerUpsBar")]
-    public class PowerUpsManager_ShowPowerUps_Patch
+    // Game Select() methods that print the focused item's description to the message display.
+    // Speak that print as an interrupting focus announcement instead of queueing it.
+    public static class FocusPrint
     {
-        static void Postfix()
+        public static void Enter() => AccessibilityMod.focusPrintDepth++;
+
+        public static Exception Exit(Exception ex)
         {
-            AccessibilityMod.Speak("Select a power-up", false);
+            if (AccessibilityMod.focusPrintDepth > 0) AccessibilityMod.focusPrintDepth--;
+            return ex;
         }
     }
 
-    // Patch PowerUpButton to announce full power-up details when selected
+    [HarmonyPatch(typeof(LevelSelectButton), "Select")]
+    public class LevelSelectButton_Select_Patch
+    {
+        static void Prefix() => FocusPrint.Enter();
+        static Exception Finalizer(Exception __exception) => FocusPrint.Exit(__exception);
+    }
+
+    [HarmonyPatch(typeof(EquipmentSelectionButton), "Select")]
+    public class EquipmentSelectionButton_Select_Patch
+    {
+        static void Prefix() => FocusPrint.Enter();
+        static Exception Finalizer(Exception __exception) => FocusPrint.Exit(__exception);
+    }
+
+    [HarmonyPatch(typeof(SlotSymbolInventoryIcon), "Select")]
+    public class SlotSymbolInventoryIcon_Select_Patch
+    {
+        static void Prefix() => AccessibilityMod.suppressPrintDepth++;
+
+        static Exception Finalizer(Exception __exception)
+        {
+            if (AccessibilityMod.suppressPrintDepth > 0) AccessibilityMod.suppressPrintDepth--;
+            return __exception;
+        }
+    }
+
+    // The mod announces upgrade shop options itself on focus change (with cost and status), so
+    // the game's own description print (which also fires on mouse hover) is not spoken.
+    [HarmonyPatch(typeof(UpgradeShopOption), "Select")]
+    public class UpgradeShopOption_Select_Patch
+    {
+        static void Prefix() => AccessibilityMod.suppressPrintDepth++;
+
+        static Exception Finalizer(Exception __exception)
+        {
+            if (AccessibilityMod.suppressPrintDepth > 0) AccessibilityMod.suppressPrintDepth--;
+            return __exception;
+        }
+    }
+
+    // Purchase feedback in the upgrade shop
+    [HarmonyPatch(typeof(UpgradeShopOption), "Click")]
+    public class UpgradeShopOption_Click_Patch
+    {
+        public struct Snapshot
+        {
+            public bool bought;
+            public int coins;
+            public string name;
+        }
+
+        static void Prefix(UpgradeShopOption __instance, out Snapshot __state)
+        {
+            __state = new Snapshot
+            {
+                bought = __instance.HasBeenBought,
+                coins = Main.PlayerInventory != null ? Main.PlayerInventory.TotalCoins : 0,
+                name = Traverse.Create(__instance).Field("displayName").GetValue<string>()
+            };
+            // "Not enough coins!" etc. should interrupt
+            FocusPrint.Enter();
+        }
+
+        static void Postfix(UpgradeShopOption __instance, Snapshot __state)
+        {
+            if (Main.PlayerInventory == null) return;
+
+            int coins = Main.PlayerInventory.TotalCoins;
+            string coinsLeft = $"{AccessibilityMod.Money(coins)} left.";
+            // Spoken in front of the next focused item (the game moves focus after buying)
+            if (!__state.bought && __instance.HasBeenBought)
+            {
+                AccessibilityMod.SetFocusPrefix($"Bought {__state.name}. {coinsLeft}");
+            }
+            else if (coins < __state.coins)
+            {
+                AccessibilityMod.SetFocusPrefix(coinsLeft);
+            }
+        }
+
+        static Exception Finalizer(Exception __exception) => FocusPrint.Exit(__exception);
+    }
+
+    // The wheels start spinning on their own; the game's first message ("press space to spin")
+    // is misleading for a screen reader user. Space stops the wheels.
+    [HarmonyPatch(typeof(SpinnerWheelManager), "HandleSpinningEnter")]
+    public class SpinnerWheelManager_HandleSpinningEnter_Patch
+    {
+        static void Prefix()
+        {
+            AccessibilityMod.skipNextPrint = true;
+            WheelStopAnnouncer.Reset();
+        }
+
+        static void Postfix() => AccessibilityMod.skipNextPrint = false;
+    }
+
+    // Announce the full power-up details on focus. The game's own print of the description is
+    // suppressed so it isn't spoken a second time.
     [HarmonyPatch(typeof(PowerUpButton), "SelectButton")]
     public class PowerUpButton_SelectButton_Patch
     {
-        static bool Prefix(PowerUpButton __instance)
+        static void Prefix(PowerUpButton __instance)
         {
             if (__instance != null && __instance.PowerUp != null)
             {
                 PowerUp powerUp = __instance.PowerUp;
-                
-                // Get the full description which includes internal description and cost
-                string fullDescription = powerUp.GetDescription();
-                
-                // Build announcement with name first
-                string announcement = powerUp.displayName + ". " + fullDescription;
-                
-                AccessibilityMod.SpeakImmediate(announcement);
+                string name = null;
+                try { name = powerUp.displayNameLocalized?.GetLocalizedString(); } catch { }
+                if (string.IsNullOrEmpty(name)) name = powerUp.displayName;
+
+                string announcement = name + ". " + powerUp.GetDescription();
+                var button = __instance.GetComponent<Button>();
+                if (button != null && !button.interactable)
+                {
+                    announcement += ". Unavailable";
+                }
+                AccessibilityMod.SpeakFocus(announcement);
             }
-            
-            // Let the original method run
-            return true;
+            AccessibilityMod.suppressPrintDepth++;
+        }
+
+        static Exception Finalizer(Exception __exception)
+        {
+            if (AccessibilityMod.suppressPrintDepth > 0) AccessibilityMod.suppressPrintDepth--;
+            return __exception;
         }
     }
 
-    // Patch SpinnerWheel.Stop to announce spin results
-    [HarmonyPatch(typeof(SpinnerWheel), "Stop")]
-    public class SpinnerWheel_Stop_Patch
+    // Spinning feedback: lucky rolls and criticals
+    [HarmonyPatch(typeof(UIFeedbackManager), "SpawnImagePopupWorldSpace")]
+    public class UIFeedbackManager_SpawnImagePopup_Patch
     {
-        private static float lastSpinTime = 0f;
-        private const float RAPID_SPIN_THRESHOLD = 0.1f; // 100ms - auto-spins happen within milliseconds
-
-        private static string GetLocalizedSymbolName(SlotSymbol symbol)
+        static void Prefix(Sprite image)
         {
-            if (symbol == null) return "";
-
-            // DisplayName should contain the localized name if the game is properly configured
-            // The game's SlotSymbol objects use Unity's localization system
-            return symbol.DisplayName;
-        }
-
-        static void Postfix(SpinnerWheel __instance, SlotSymbol __result)
-        {
-            if (__result != null)
+            var swm = Main.SpinnerWheelManager;
+            if (swm != null && image != null && image == swm.luckyIcon)
             {
-                float currentTime = Time.time;
-                float timeSinceLastSpin = currentTime - lastSpinTime;
-
-                // Only announce if this is NOT a rapid auto-spin
-                // Manual spins are 1+ seconds apart, auto-spins are milliseconds apart
-                // If it's been more than 100ms since last spin, it's likely manual
-                if (lastSpinTime == 0f || timeSinceLastSpin > RAPID_SPIN_THRESHOLD)
-                {
-                    string symbolName = GetLocalizedSymbolName(__result);
-                    AccessibilityMod.Speak(symbolName, false);
-                    lastSpinTime = currentTime;
-                }
-                else
-                {
-                    // Rapid spin detected (auto-spin), suppress but update time
-                    lastSpinTime = currentTime;
-                }
+                WheelStopAnnouncer.lucky = true;
             }
         }
     }
 
-    // Patch StoryBeatManager to announce story text
+    [HarmonyPatch(typeof(SpinnerWheelManager), "CriticalFeedback")]
+    public class SpinnerWheelManager_CriticalFeedback_Patch
+    {
+        static void Postfix() => WheelStopAnnouncer.critical = true;
+    }
+
+    [HarmonyPatch(typeof(SpinnerWheelManager), "MegaCriticalFeedback")]
+    public class SpinnerWheelManager_MegaCriticalFeedback_Patch
+    {
+        static void Postfix() => WheelStopAnnouncer.megaCritical = true;
+    }
+
     [HarmonyPatch(typeof(StoryBeatManager), "TypeText")]
     public class StoryBeatManager_TypeText_Patch
     {
@@ -1211,44 +1630,26 @@ namespace SlotsAndDaggersAccessibility
         {
             if (!string.IsNullOrEmpty(fullText))
             {
-                AccessibilityMod.Speak(fullText, true);
+                AccessibilityMod.Speak(fullText, false);
             }
         }
     }
 
-    // Patch UIManager.ShowSafetyDialogue to announce the dialogue message
     [HarmonyPatch(typeof(UIManager), "ShowSafetyDialogue")]
     public class UIManager_ShowSafetyDialogue_Patch
     {
         static void Postfix(UIManager __instance)
         {
-            // Get the actual message text from the UI
-            var messageField = typeof(UIManager).GetField("safetyDialogueMessage", 
-                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            if (messageField != null)
-            {
-                var messageComponent = messageField.GetValue(__instance) as TMPro.TextMeshProUGUI;
-                if (messageComponent != null)
-                {
-                    string message = messageComponent.text;
-                    // Suppress the next button announcement and speak the dialog message
-                    AccessibilityMod.suppressNextButtonAnnouncement = true;
-                    
-                    if (!string.IsNullOrEmpty(message))
-                    {
-                        AccessibilityMod.SpeakImmediate(message);
-                    }
-                    else
-                    {
-                        // Empty message means quit dialog - check if there's a localized string
-                        AccessibilityMod.SpeakImmediate("Quit the game?");
-                    }
-                }
-            }
+            var messageComponent = Traverse.Create(__instance).Field("safetyDialogueMessage").GetValue<TMPro.TextMeshProUGUI>();
+            if (messageComponent == null) return;
+
+            // Suppress the next button announcement and speak the dialog message
+            AccessibilityMod.suppressNextButtonAnnouncement = true;
+            string message = messageComponent.text;
+            AccessibilityMod.SpeakImmediate(string.IsNullOrEmpty(message) ? "Quit the game?" : message);
         }
     }
 
-    // Patch LevelSelectionManager to announce level selection
     [HarmonyPatch(typeof(LevelSelectionManager), "ShowLevelSelectionScreen")]
     public class LevelSelectionManager_Show_Patch
     {
@@ -1258,7 +1659,6 @@ namespace SlotsAndDaggersAccessibility
         }
     }
 
-    // Patch EquipmentSelectionManager to announce equipment selection
     [HarmonyPatch(typeof(EquipmentSelectionManager), "ShowEquipmentSelectionScreen")]
     public class EquipmentSelectionManager_Show_Patch
     {
@@ -1268,114 +1668,59 @@ namespace SlotsAndDaggersAccessibility
         }
     }
 
-    // Patch GameOverScreenUGUI to announce game over details
     [HarmonyPatch(typeof(GameOverScreenUGUI), "ShowContinueButton")]
     public class GameOverScreenUGUI_ShowContinueButton_Patch
     {
         static void Prefix()
         {
-            // When continue button appears, announce the final stats
-            if (Main.ScoreManager != null)
-            {
-                int finalScore = Main.ScoreManager.CurrentScore;
-                int highscore = Main.ScoreManager.CurrentHighscore;
-                int chipsEarned = Main.ScoreManager.ChipsEarnedThisRun;
-                int totalChips = Main.PlayerInventory != null ? Main.PlayerInventory.Chips : 0;
+            if (Main.ScoreManager == null) return;
 
-                string announcement = string.Format(
-                    "Game Over. Final score: {0}. High score: {1}. Chips earned this run: {2}. Total chips: {3}. Press Enter to continue.",
-                    finalScore, highscore, chipsEarned, totalChips);
+            int finalScore = Main.ScoreManager.CurrentScore;
+            int highscore = Main.ScoreManager.CurrentHighscore;
+            int chipsEarned = Main.ScoreManager.ChipsEarnedThisRun;
+            int totalChips = Main.PlayerInventory != null ? Main.PlayerInventory.Chips : 0;
 
-                AccessibilityMod.Speak(announcement, true);
-            }
+            string announcement = string.Format(
+                "Game Over. Final score: {0}. High score: {1}. Chips earned this run: {2}. Total chips: {3}. Press Enter to continue.",
+                finalScore, highscore, chipsEarned, totalChips);
+
+            // Queued so the death messages before it can finish
+            AccessibilityMod.Speak(announcement, false);
         }
     }
 
-    // Patch Slider to announce value changes
     [HarmonyPatch(typeof(Slider), "Set", new Type[] { typeof(float), typeof(bool) })]
     public class Slider_Set_Patch
     {
-        private static Dictionary<Slider, float> lastAnnouncedValues = new Dictionary<Slider, float>();
+        private static readonly Dictionary<Slider, float> lastAnnouncedValues = new Dictionary<Slider, float>();
         private const float ANNOUNCE_THRESHOLD = 0.05f; // Only announce if value changes by 5% or more
-        
-        static void Postfix(Slider __instance, float input)
+
+        static void Postfix(Slider __instance)
         {
             if (__instance == null || !__instance.gameObject.activeInHierarchy) return;
-            
-            // Check if this slider is selected by the EventSystem
-            if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject == __instance.gameObject)
+            if (EventSystem.current == null || EventSystem.current.currentSelectedGameObject != __instance.gameObject) return;
+
+            float last;
+            if (!lastAnnouncedValues.TryGetValue(__instance, out last) ||
+                Mathf.Abs(last - __instance.value) >= ANNOUNCE_THRESHOLD * (__instance.maxValue - __instance.minValue))
             {
-                // Only announce if value changed significantly
-                if (!lastAnnouncedValues.ContainsKey(__instance) || 
-                    Mathf.Abs(lastAnnouncedValues[__instance] - __instance.value) >= ANNOUNCE_THRESHOLD * (__instance.maxValue - __instance.minValue))
-                {
-                    float percentage = ((__instance.value - __instance.minValue) / (__instance.maxValue - __instance.minValue)) * 100f;
-                    AccessibilityMod.SpeakImmediate($"{Mathf.RoundToInt(percentage)}%");
-                    lastAnnouncedValues[__instance] = __instance.value;
-                }
+                AccessibilityMod.SpeakImmediate($"{AccessibilityMod.SliderPercent(__instance)}%");
+                lastAnnouncedValues[__instance] = __instance.value;
             }
         }
     }
 
-    // Patch Toggle to announce state changes
     [HarmonyPatch(typeof(Toggle), "Set", new Type[] { typeof(bool), typeof(bool) })]
     public class Toggle_Set_Patch
     {
         static void Postfix(Toggle __instance, bool value)
         {
             if (__instance == null || !__instance.gameObject.activeInHierarchy) return;
-            
-            // Check if this toggle is selected by the EventSystem
+
             if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject == __instance.gameObject)
             {
-                string state = value ? "On" : "Off";
-                AccessibilityMod.SpeakImmediate(state);
+                AccessibilityMod.SpeakImmediate(value ? "On" : "Off");
             }
-        }
-    }
-
-    // Patch TMP_Dropdown to announce selection changes
-    // DISABLED: Method signature issue causing Harmony to fail
-    /*
-    [HarmonyPatch(typeof(TMPro.TMP_Dropdown), "Set", new Type[] { typeof(int), typeof(bool) })]
-    public class TMP_Dropdown_Set_Patch
-    {
-        static void Postfix(TMPro.TMP_Dropdown __instance, int value)
-        {
-            if (__instance == null || !__instance.gameObject.activeInHierarchy) return;
-            
-            // Check if this dropdown is selected by the EventSystem
-            if (EventSystem.current != null && EventSystem.current.currentSelectedGameObject == __instance.gameObject)
-            {
-                if (value >= 0 && value < __instance.options.Count)
-                {
-                    string selectedOption = __instance.options[value].text;
-                    AccessibilityMod.SpeakImmediate(selectedOption);
-                }
-            }
-        }
-    }
-    */
-
-    // Patch Button OnClick to provide audio feedback
-    [HarmonyPatch(typeof(Button), "Press")]
-    public class Button_Press_Patch
-    {
-        static void Prefix(Button __instance)
-        {
-            // Disabled - no need to announce button activation
-            // Users already hear the button text from CheckUIFocusChanges
-            /*
-            if (__instance != null && __instance.IsInteractable())
-            {
-                // Get button text for announcement
-                var tmp = __instance.GetComponentInChildren<TMPro.TextMeshProUGUI>();
-                if (tmp != null && !string.IsNullOrEmpty(tmp.text))
-                {
-                    AccessibilityMod.Speak($"{tmp.text}, activated", false);
-                }
-            }
-            */
         }
     }
 }
